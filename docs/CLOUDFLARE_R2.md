@@ -1,29 +1,34 @@
 # Cloudflare R2 для LocalSearch
 
-Акаунт: `bc820c1a9031881d7514820eb6a925d9` (той самий, що PDF Portal).
+Цей документ для **мейнтейнера**: як викласти оновлення на власний CDN (R2). Звичайним користувачам достатньо **GitHub Releases**.
 
-## Створення bucket
+Акаунт Cloudflare: `bc820c1a9031881d7514820eb6a925d9` (той самий, що для PDF Portal).
 
-1. Dash → **R2 Object Storage** → **Create bucket**
-2. Name: `localsearch-updates`
-3. Location: **Eastern Europe (EEUR)**
-4. Default storage class: **Standard**
+## Bucket
 
-## Public Development URL
+1. Dashboard → **R2 Object Storage** → **Create bucket**
+2. Назва: `localsearch-updates`
+3. Регіон: **Eastern Europe (EEUR)**
+4. Клас зберігання: **Standard**
 
-1. Bucket → **Settings** → **Public Development URL** → **Enable**
-2. Скопіюйте URL (уже увімкнено для `localsearch-updates`):
+## Публічне посилання (Development URL)
+
+1. Відкрийте bucket → **Settings** → **Public Development URL** → **Enable**
+2. Скопіюйте URL (для поточного bucket уже увімкнено):  
    `https://pub-220a0e66afa04cf2967c9e64be00f07c.r2.dev`
-3. Вставте в `keys/r2_updates.json` як `public_base_url` (у коді вже `DEFAULT_UPDATE_BASE_URL`)
+3. Вставте його в `keys/r2_updates.json` як `public_base_url`  
+   (у коді той самий адрес уже заданий як запасний `DEFAULT_UPDATE_BASE_URL`)
 
-> r2.dev rate-limited; для продакшену пізніше можна додати Custom Domain
-> (наприклад `localsearch-updates.fin-zvit.kyiv.ua`). Код читає URL з config — міняти білд не треба.
+> Посилання `r2.dev` має ліміти. Для постійного використання краще пізніше додати свій домен  
+> (наприклад `localsearch-updates.fin-zvit.kyiv.ua`). Програма бере URL з конфігу — перезбирати клієнтів не обов’язково.
 
-## API Token (publish)
+## API-токен для публікації
 
-1. R2 → **Manage R2 API Tokens** → Create
-2. Permissions: **Object Read & Write** на bucket `localsearch-updates`
-3. Збережіть Access Key ID + Secret Access Key у gitignored файл:
+1. R2 → **Manage R2 API Tokens** → Create  
+2. Права: **Object Read & Write** на bucket `localsearch-updates`  
+3. Збережіть Access Key ID і Secret у файл, який **не** комітиться в Git:
+
+Скопіюйте [`keys/r2_updates.example.json`](../keys/r2_updates.example.json) → `keys/r2_updates.json` і заповніть:
 
 ```json
 {
@@ -35,28 +40,38 @@
 }
 ```
 
-Шлях: `keys/r2_updates.json` (див. `keys/README.md`).
+Докладніше: [`keys/README.md`](../keys/README.md).
 
-Альтернатива — env: `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_PUBLIC_BASE_URL`,
-`R2_BUCKET`, `R2_ACCOUNT_ID`, або `LOCALSEARCH_R2_KEYS` / `LOCALSEARCH_UPDATE_BASE_URL`.
+Або через змінні середовища:  
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_PUBLIC_BASE_URL`, `R2_BUCKET`, `R2_ACCOUNT_ID`,  
+або шляхи `LOCALSEARCH_R2_KEYS` / `LOCALSEARCH_UPDATE_BASE_URL`.
 
-## Об’єкти після `build_release.py`
+## Що з’являється в bucket після публікації
 
-| Key | Призначення |
-|-----|-------------|
-| `version.json` | Маніфест (version, checksum, notes, installer) |
-| `update.zip` | Payload застосунку (3 exe + `_internal`) |
-| `LocalSearch_Installer.exe` | Актуальний інсталятор для сайту Фін-звіт |
+| Файл | Навіщо |
+|-----|--------|
+| `version.json` | Версія, контрольна сума, нотатки, ім’я інсталятора |
+| `update.zip` | Пакунок програми (exe + `_internal`) |
+| `LocalSearch_Installer.exe` | Інсталятор для сторінки завантаження |
 
-S3 API endpoint:
+S3 endpoint:
 
 `https://bc820c1a9031881d7514820eb6a925d9.r2.cloudflarestorage.com/localsearch-updates`
 
-## Перевірка
+## Публікація
+
+Спочатку зберіть реліз локально, потім:
 
 ```bat
-python -m app.indexer.mft_service --status
+python build_release.py --no-bump --publish-r2
+```
+
+(Основний шлях для всіх — GitHub Release без цього прапора.)
+
+Перевірити маніфест:
+
+```bat
 curl -A "Mozilla/5.0" https://pub-XXXX.r2.dev/version.json
 ```
 
-Клієнти качають без ключів; publish лише з машини розробника.
+Клієнти завантажують оновлення **без** ваших ключів. Ключі потрібні лише на машині, з якої ви викладаєте файли.

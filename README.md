@@ -1,26 +1,26 @@
 # LocalSearch
 
-Локальний швидкий пошук файлів і документів для Windows (аналог Spotlight). Повністю offline: індекс і пошук на вашому ПК.
+Швидкий пошук файлів і документів на вашому комп’ютері з Windows — як Spotlight на Mac, але повністю офлайн. Нічого не відправляється в хмару: індекс і пошук лишаються на ПК.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Архітектура
+## Як це влаштовано
 
 ```
-Hotkey / Трей  →  Agent  →  Indexer  →  SQLite
-                     ↓
-              GUI (--show)
+Гаряча клавіша / трей  →  Агент  →  Індексатор  →  SQLite
+                              ↓
+                         Вікно пошуку
 ```
 
-| Компонент | Роль |
+| Частина | Навіщо |
 |---|---|
-| **GUI** (`LocalSearch`) | Пошук по SQLite, без скану диска під час запиту |
-| **Indexer** | Інкрементальна індексація (окремий процес) |
-| **Agent** | Трей, global hotkey, періодичний/watcher scan |
+| **Вікно пошуку** (`LocalSearch`) | Шукає вже в готовому індексі — без обходу диска під час запиту |
+| **Індексатор** | Окремий процес: сканує папки й оновлює базу |
+| **Агент** | Іконка в треї, гаряча клавіша, фонове оновлення індексу |
 
-Дані користувача: `%LOCALAPPDATA%\LocalSearch\`
+Дані програми: `%LOCALAPPDATA%\LocalSearch\`
 
-## Встановлення (з вихідного коду)
+## Встановлення з коду
 
 ```bat
 git clone https://github.com/GoodAlex83/LocalSearch.git
@@ -28,15 +28,17 @@ cd LocalSearch
 python -m pip install -r requirements.txt
 ```
 
-## Запуск (без вікна консолі)
+## Запуск
+
+Без зайвого вікна консолі:
 
 ```bat
-run.bat              REM GUI через pythonw
+run.bat              REM вікно пошуку
 run_agent.bat        REM фоновий агент у треї
-run_indexer.bat      REM разовий scan
+run_indexer.bat      REM один прохід індексації
 ```
 
-Або:
+Те саме через Python:
 
 ```bat
 pythonw -m app.main
@@ -44,57 +46,63 @@ pythonw -m app.agent
 python -m app.indexer.indexer --scan
 ```
 
-Гаряча клавіша за замовчуванням: **Ctrl+Shift+Space** (Налаштування → Фоновий агент; якщо зайнята — агент підбирає fallback).
+Гаряча клавіша за замовчуванням: **Ctrl+Shift+Space**  
+(можна змінити в **Налаштування → Фоновий агент**; якщо клавіша зайнята — агент підбере іншу).
 
 ## Оновлення програми
 
-За замовчуванням додаток перевіряє **GitHub Releases** (файли `version.json` + `update.zip` у latest release).
+За замовчуванням програма дивиться на **GitHub Releases** (файли `version.json` і `update.zip` у останньому релізі).
 
-У **Налаштування → Загальні** можна обрати канал:
+У **Налаштування → Загальні** можна обрати джерело:
 
-- **GitHub Releases** (рекомендовано для публічних збірок)
-- **Cloudflare R2** (опційний CDN мейнтейнера)
+- **GitHub Releases** — звичайний варіант для всіх
+- **Cloudflare R2** — запасний канал для мейнтейнера
 
-Перевірка: при старті GUI, періодично, або кнопка «Перевірити оновлення».
+Перевірка відбувається при старті, час від часу в фоні, або кнопкою «Перевірити оновлення».
 
 ## Збірка та реліз
 
 ```bat
-build.bat                      REM 3 exe + update.zip + version.json
-build_installer.bat            REM тонкий LocalSearch_Installer.exe (опційно)
-python build_release.py --notes "…"
+build.bat                      REM три .exe + update.zip + version.json
+build_installer.bat            REM тонкий інсталятор (за бажанням)
+python build_release.py --notes "Коротко, що змінилось"
 ```
 
-`build_release.py` за замовчуванням створює **GitHub Release** (`gh release create`) з `update.zip` і `version.json`.
+`build_release.py` зазвичай викладає реліз на **GitHub** (`update.zip` і `version.json`).
 
-Опційна публікація на Cloudflare R2 (лише для мейнтейнера з локальними ключами):
+Якщо потрібен ще й Cloudflare R2 (лише з вашої машини, з локальними ключами):
 
 ```bat
 python build_release.py --no-bump --publish-r2
 ```
 
-Шаблон ключів: [`keys/r2_updates.example.json`](keys/r2_updates.example.json) → скопіювати в `keys/r2_updates.json` (файл у `.gitignore`, **не комітити**). Деталі: [docs/CLOUDFLARE_R2.md](docs/CLOUDFLARE_R2.md).
+Подробиці про R2: [docs/CLOUDFLARE_R2.md](docs/CLOUDFLARE_R2.md).
 
-Бінарники в `dist\LocalSearch\`:
+Після збірки в `dist\LocalSearch\`:
 
-- `LocalSearch.exe` — GUI
+- `LocalSearch.exe` — вікно пошуку
 - `LocalSearchIndexer.exe` — індексатор
-- `LocalSearchAgent.exe` — трей-агент
+- `LocalSearchAgent.exe` — агент у треї
 
-SmartScreen («нерозпізнана програма») очікуваний без Authenticode — див. [docs/FINZVIT_DOWNLOAD.md](docs/FINZVIT_DOWNLOAD.md).
+Windows іноді показує SmartScreen («нерозпізнана програма») — це очікувано без підпису Code Signing. Як обійти: [docs/FINZVIT_DOWNLOAD.md](docs/FINZVIT_DOWNLOAD.md).
 
 ## Фоновий агент
 
-- Іконка в системному треї (меню: показати пошук, оновити індекс, перезапуск, вихід)
-- Global hotkey → показати пошук (single-instance)
-- Інкрементальний scan за таймером / watchdog / USN (opt-in)
-- Автозапуск: Налаштування → «Запускати агент разом із Windows»
+- Іконка в системному треї: показати пошук, оновити індекс, перезапуск, вихід
+- Гаряча клавіша відкриває вікно пошуку (працює лише один примірник GUI)
+- Фонове оновлення індексу за таймером, стеженням за папками або через USN (за бажанням)
+- Автозапуск з Windows: увімкніть у **Налаштування → Фоновий агент**
 
-Закриття вікна GUI за замовчуванням **ховає** його; повний вихід — з меню трею агента.
+Закриття вікна за замовчуванням **ховає** програму в трей. Повний вихід — пункт «Вихід» у меню агента.
 
-## Windows Search / NTFS
+## Додаткові опції (за бажанням)
 
-Opt-in у налаштуваннях: виключення з індексу Windows Search, швидкий NTFS metadata helper (UAC). Деталі в UI і нижче в історії змін документації.
+У налаштуваннях можна:
+
+- виключити папки LocalSearch з індексу **Windows Search**;
+- увімкнути швидкий NTFS-індекс імен файлів (потрібне підтвердження UAC).
+
+Усе це вимикається так само легко, як увімкнулось — без «прихованих» змін у системі.
 
 ## Тести
 
@@ -104,17 +112,17 @@ python -m pytest tests -q
 
 ## Безпека
 
-- Локально, без telemetry / cloud API для пошуку документів
-- Indexer лише читає файли; запис у SQLite / config / logs
-- Секрети publish (R2, токени) лише локально, не в репозиторії
+- Пошук і індекс лише локально — без телеметрії та хмарних API для вмісту файлів
+- Індексатор читає файли; записує лише в свою базу, конфіг і логи
+- Секрети для публікації (R2 тощо) лишаються на вашому ПК і не потрапляють у репозиторій
 
 ## Ліцензія
 
 [MIT](LICENSE)
 
-## Відомі обмеження
+## Обмеження
 
-- Скановані PDF без OCR
-- Старі `.doc/.xls/.ppt` — лише назва
-- Junctions за замовчуванням не обходяться
-- Google Drive — лише Mirror Files як локальна папка
+- PDF зі сканів без OCR — лише за іменем (і що вдалося витягнути з тексту)
+- Старі формати `.doc` / `.xls` / `.ppt` — переважно пошук за назвою
+- Junction-и за замовчуванням не обходяться
+- Google Drive: зручно працює з режимом Mirror Files (локальна папка)

@@ -1,11 +1,15 @@
-# Ключі для публікації оновлень LocalSearch
+# Ключі для публікації на Cloudflare R2
 
-Ця папка **не комітиться** в Git.
+У Git потрапляють лише **шаблони** з цієї папки.  
+Файл із справжніми секретами — `r2_updates.json` — у `.gitignore` і **не** комітиться.
 
-## `r2_updates.json` (обов’язково для `build_release.py --publish`)
+Звичайним користувачам ці ключі **не потрібні** (оновлення йдуть з GitHub Releases).
 
-Скопіюйте шаблон і заповніть Access Key з Cloudflare R2 → Manage API Tokens
-(Object Read & Write на bucket `localsearch-updates`):
+## `r2_updates.json` (для `build_release.py --publish-r2`)
+
+1. Скопіюйте [`r2_updates.example.json`](r2_updates.example.json) у `r2_updates.json`
+2. У Cloudflare R2 створіть API Token з правом **Object Read & Write** на bucket `localsearch-updates`
+3. Впишіть Access Key ID і Secret:
 
 ```json
 {
@@ -17,6 +21,6 @@
 }
 ```
 
-Можна перевикористати token від PDF Portal, якщо scope охоплює кілька bucket, або створити окремий.
+Можна взяти той самий токен, що для PDF Portal (якщо він покриває кілька bucket), або створити окремий.
 
-Див. також [docs/CLOUDFLARE_R2.md](../docs/CLOUDFLARE_R2.md).
+Покроково: [docs/CLOUDFLARE_R2.md](../docs/CLOUDFLARE_R2.md).
