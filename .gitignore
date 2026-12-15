@@ -1,0 +1,37 @@
+# Secrets / publish credentials
+keys/r2_updates.json
+keys/*.pem
+keys/*_sftp
+.env
+.env.*
+GH_TOKEN
+.github_token
+
+# Build / release artifacts
+build/
+dist/
+*.spec.bak
+update.zip
+version.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# Local app data / IDE
+logs/
+data/
+.cursor/
+.idea/
+.vscode/
+*.db
+*.db-wal
+*.db-shm
+agent.lock
+indexer.lock
+
+# OS junk
+Thumbs.db
+Desktop.ini
+*.log

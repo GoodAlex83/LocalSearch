@@ -1,0 +1,194 @@
+"""Indexer incremental behaviour tests."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from unittest import mock
+
+from app.core import database as db
+from app.core.config import AppConfig
+from app.core.models import ContentIndexStatus
+from app.indexer.indexer import Indexer
+
+
+def _make_indexer(cfg: AppConfig) -> Indexer:
+    return Indexer(cfg)
+
+
+def test_scandir_backend_default(app_config: AppConfig, sample_docs: Path) -> None:
+    """Without ntfs_fast_index, metadata path stays on scandir (regression)."""
+    app_config.ntfs_fast_index = False
+    app_config.metadata_backend = "scandir"
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+    with mock.patch("app.indexer.indexer.iter_files", wraps=__import__("app.indexer.scanner", fromlist=["iter_files"]).iter_files) as mocked:
+        stats = _make_indexer(app_config).run(metadata_backend="scandir")
+        assert mocked.called
+        assert stats.files_scanned > 0
+
+
+def test_new_file_indexed(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+
+    stats = _make_indexer(app_config).run()
+    assert stats.new > 0
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        row = conn.execute(
+            "SELECT filename, content_indexed, content FROM files WHERE filename LIKE ?",
+            ("%Договір%",),
+        ).fetchone()
+        assert row is not None
+        assert "кормів" in (row["content"] or "")
+        assert row["content_indexed"] == ContentIndexStatus.INDEXED.value
+
+
+def test_unchanged_skips_parser(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+
+    _make_indexer(app_config).run()
+
+    with mock.patch("app.indexer.indexer.extract_text") as mocked:
+        stats = _make_indexer(app_config).run()
+        assert stats.unchanged > 0
+        assert stats.new == 0
+        assert mocked.call_count == 0
+
+
+def test_modified_updates_content(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+    _make_indexer(app_config).run()
+
+    target = sample_docs / "нотатки.txt"
+    time.sleep(0.05)
+    target.write_text("новий унікальний маркер XYZ123", encoding="utf-8")
+
+    stats = _make_indexer(app_config).run()
+    assert stats.updated >= 1
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        row = conn.execute(
+            "SELECT content FROM files WHERE filename = ?", ("нотатки.txt",)
+        ).fetchone()
+        assert "XYZ123" in (row["content"] or "")
+
+
+def test_deleted_file_removed(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+    _make_indexer(app_config).run()
+
+    victim = sample_docs / "data.csv"
+    assert victim.exists()
+    victim.unlink()
+
+    stats = _make_indexer(app_config).run()
+    assert stats.deleted >= 1
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        row = conn.execute(
+            "SELECT id FROM files WHERE filename = ?", ("data.csv",)
+        ).fetchone()
+        assert row is None
+
+
+def test_missing_root_does_not_purge(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        root = db.add_scan_root(conn, str(sample_docs))
+        root_id = root.id
+    _make_indexer(app_config).run()
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        before = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        assert before > 0
+
+    # Point root to a non-existent path
+    missing = sample_docs.parent / "does_not_exist_drive"
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        conn.execute("UPDATE scan_roots SET path = ? WHERE id = ?", (str(missing), root_id))
+
+    _make_indexer(app_config).run()
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        after = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        assert after == before
+
+
+def test_temp_office_excluded(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+    _make_indexer(app_config).run()
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        row = conn.execute(
+            "SELECT id FROM files WHERE filename LIKE '~$%'"
+        ).fetchone()
+        assert row is None
+
+
+def test_old_doc_filename_only(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+    _make_indexer(app_config).run()
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        row = conn.execute(
+            "SELECT content_indexed, content FROM files WHERE filename = ?",
+            ("binary.doc",),
+        ).fetchone()
+        assert row is not None
+        assert row["content_indexed"] == ContentIndexStatus.SKIPPED_FORMAT.value
+
+
+def test_targeted_update_and_directory_delete(app_config: AppConfig, sample_docs: Path) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+    indexer = _make_indexer(app_config)
+    indexer.run()
+
+    target = sample_docs / "нотатки.txt"
+    target.write_text("точкове оновлення ALPHA77", encoding="utf-8")
+    stats = indexer.index_files([target])
+    assert stats.updated >= 1
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        row = conn.execute(
+            "SELECT content FROM files WHERE filename = ?", ("нотатки.txt",)
+        ).fetchone()
+        assert "ALPHA77" in (row["content"] or "")
+
+    folder = sample_docs / "Закупівлі" / "2026"
+    victim = folder / "лист.txt"
+    assert victim.exists()
+    victim.unlink()
+    folder.rmdir()
+    stats = indexer.index_files([folder])
+    assert stats.deleted >= 1
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        row = conn.execute(
+            "SELECT id FROM files WHERE filename = ?", ("лист.txt",)
+        ).fetchone()
+        assert row is None
+
+
+def test_ini_and_yaml_are_indexed(app_config: AppConfig, tmp_path: Path) -> None:
+    root = tmp_path / "cfg"
+    root.mkdir()
+    (root / "app.ini").write_text("server=бухгалтерія\n", encoding="utf-8")
+    (root / "deploy.yaml").write_text("name: локальний пошук\n", encoding="utf-8")
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(root))
+    stats = _make_indexer(app_config).run()
+    assert stats.new >= 2
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT filename, content_indexed, content FROM files ORDER BY filename"
+        ).fetchall()
+        by_name = {row["filename"]: row for row in rows}
+        assert by_name["app.ini"]["content_indexed"] == ContentIndexStatus.INDEXED.value
+        assert "бухгалтерія" in (by_name["app.ini"]["content"] or "")
+        assert "пошук" in (by_name["deploy.yaml"]["content"] or "")

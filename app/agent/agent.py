@@ -1,0 +1,475 @@
+"""LocalSearch background tray agent."""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QMessageBox
+
+from app.agent.autostart import disable_autostart, enable_autostart, is_autostart_enabled
+from app.agent.hotkeys import GlobalHotkey
+from app.agent.watcher import DebouncedRootWatcher
+from app.core import database as db
+from app.core.config import (
+    get_app_data_dir,
+    get_lock_path,
+    load_config,
+    save_config,
+)
+from app.indexer.indexer import is_indexer_running
+from app.utils.app_icon import app_icon, apply_app_icon
+from app.utils.logging_utils import setup_logging
+from app.utils.windows_utils import (
+    set_process_below_normal_priority,
+    start_agent_process,
+    start_gui_process,
+    start_indexer_process,
+)
+
+logger = logging.getLogger("localsearch.agent")
+
+AGENT_LOCK = "agent.lock"
+AGENT_SERVER_NAME = "LocalSearchAgentSingleInstance"
+
+
+def _agent_lock_path() -> Path:
+    return get_app_data_dir() / AGENT_LOCK
+
+
+def _acquire_agent_lock() -> bool:
+    path = _agent_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            pid = int(path.read_text(encoding="utf-8").strip() or "0")
+        except ValueError:
+            pid = 0
+        if pid and _pid_running(pid):
+            return False
+        path.unlink(missing_ok=True)
+    path.write_text(str(os.getpid()), encoding="utf-8")
+    atexit.register(_release_agent_lock)
+    return True
+
+
+def _release_agent_lock() -> None:
+    path = _agent_lock_path()
+    try:
+        if path.exists() and path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        exit_code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        kernel32.CloseHandle(handle)
+        # STILL_ACTIVE = 259
+        return bool(ok) and exit_code.value == 259
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+class AgentApp:
+    def __init__(self) -> None:
+        self.config = load_config()
+        set_process_below_normal_priority()
+        self._last_scan_ts = 0.0
+        self._hotkey = GlobalHotkey(hotkey_id=42)
+        self._watcher: DebouncedRootWatcher | None = None
+        self._usn_timer: QTimer | None = None
+        self._usn_active = False
+
+        self.app = QApplication(sys.argv)
+        self.app.setQuitOnLastWindowClosed(False)
+        self.app.setApplicationName("LocalSearchAgent")
+        apply_app_icon(self.app)
+
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            QMessageBox.critical(None, "LocalSearch", "System tray is not available.")
+            raise SystemExit(1)
+
+        self.tray = QSystemTrayIcon(app_icon(), self.app)
+        self.tray.setToolTip(self._versioned_tooltip())
+        menu = QMenu()
+        act_show = QAction("Показати пошук", menu)
+        act_show.triggered.connect(self.show_search)
+        act_scan = QAction("Оновити індекс зараз", menu)
+        act_scan.triggered.connect(lambda: self.request_scan(force=True))
+        self.act_auto = QAction("Автоіндексація", menu)
+        self.act_auto.setCheckable(True)
+        self.act_auto.setChecked(True)
+        self.act_watch = QAction("Слідкувати за файлами", menu)
+        self.act_watch.setCheckable(True)
+        self.act_watch.setChecked(self.config.agent_watcher_enabled)
+        self.act_watch.toggled.connect(self._toggle_watcher)
+        act_restart = QAction("Перезапуск", menu)
+        act_restart.triggered.connect(self.restart)
+        act_quit = QAction("Вихід", menu)
+        act_quit.triggered.connect(self.shutdown)
+        menu.addAction(act_show)
+        menu.addAction(act_scan)
+        menu.addSeparator()
+        menu.addAction(self.act_auto)
+        menu.addAction(self.act_watch)
+        menu.addSeparator()
+        menu.addAction(act_restart)
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+        self._register_hotkey()
+
+        # Periodic scan
+        interval_ms = max(5, int(self.config.agent_scan_interval_minutes)) * 60 * 1000
+        self._scan_timer = QTimer()
+        self._scan_timer.setInterval(interval_ms)
+        self._scan_timer.timeout.connect(lambda: self.request_scan(force=False))
+        self._scan_timer.start()
+
+        self._start_watcher()
+        self._start_usn_poller()
+        # Soft delayed first scan after startup (avoid boot storm)
+        QTimer.singleShot(15_000, lambda: self.request_scan(force=False))
+
+        active = self._hotkey.active_spec or self.config.agent_hotkey
+        self.tray.showMessage(
+            "LocalSearch",
+            f"Агент запущено. Гаряча клавіша: {active}",
+            QSystemTrayIcon.MessageIcon.Information,
+            3000,
+        )
+
+    def _register_hotkey(self) -> None:
+        wanted = self.config.agent_hotkey
+        ok = self._hotkey.register(wanted, self.show_search)
+        active = self._hotkey.active_spec
+        if not ok:
+            self.tray.showMessage(
+                "LocalSearch",
+                f"Не вдалося зареєструвати клавішу {wanted} (зайнята іншою програмою)",
+                QSystemTrayIcon.MessageIcon.Warning,
+                5000,
+            )
+            return
+        if active and active.lower() != wanted.strip().lower():
+            self.config.agent_hotkey = active
+            try:
+                save_config(self.config)
+            except OSError:
+                logger.debug("Could not persist fallback hotkey", exc_info=True)
+            logger.warning("Hotkey fallback: %s → %s", wanted, active)
+        self.tray.setToolTip(self._versioned_tooltip(hotkey=active))
+
+    def _app_version(self) -> str:
+        from app import __version__ as pkg_version
+
+        return (getattr(self.config, "version", None) or pkg_version or "").strip()
+
+    def _versioned_tooltip(self, *, hotkey: str | None = None) -> str:
+        ver = self._app_version()
+        base = f"LocalSearch v{ver}" if ver else "LocalSearch"
+        if hotkey:
+            return f"{base} — {hotkey}"
+        return f"{base} — фоновий агент"
+
+    def _usn_live_healthy(self) -> bool:
+        if not getattr(self.config, "ntfs_usn_live", False):
+            return False
+        try:
+            from app.indexer.mft_service import is_helper_running
+
+            return bool(is_helper_running())
+        except Exception:
+            return False
+
+    def _full_reconcile_due(self) -> bool:
+        """True if a rare full reconcile should run while USN is healthy."""
+        hours = int(getattr(self.config, "agent_usn_reconcile_hours", 24) or 0)
+        if hours <= 0:
+            return False
+        try:
+            cfg = load_config()
+            db.ensure_db(cfg.resolved_database_path())
+            with db.db_connection(cfg.resolved_database_path(), readonly=True) as conn:
+                raw = db.get_meta(conn, "last_full_reconcile_ts") or "0"
+            last = float(raw)
+        except Exception:
+            last = 0.0
+        return (time.time() - last) >= hours * 3600
+
+    def _mark_full_reconcile(self) -> None:
+        try:
+            cfg = load_config()
+            path = cfg.resolved_database_path()
+            db.ensure_db(path)
+            with db.db_connection(path) as conn:
+                db.set_meta(conn, "last_full_reconcile_ts", str(time.time()))
+                conn.commit()
+        except Exception:
+            logger.debug("Could not persist last_full_reconcile_ts", exc_info=True)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.show_search()
+
+    def show_search(self) -> None:
+        logger.info("Show search requested")
+        try:
+            start_gui_process(show=True)
+        except OSError:
+            logger.exception("Failed to start GUI")
+
+    def request_scan(self, *, force: bool = False) -> None:
+        if not self.act_auto.isChecked() and not force:
+            return
+        if is_indexer_running() or get_lock_path().exists() and is_indexer_running():
+            logger.debug("Indexer busy — skip agent scan")
+            return
+        now = time.monotonic()
+        cooldown = max(30, int(self.config.agent_scan_cooldown_seconds))
+        if not force and (now - self._last_scan_ts) < cooldown:
+            logger.debug("Scan cooldown active")
+            return
+        # USN live: skip routine full walks; only rare reconcile or force.
+        if not force and self._usn_live_healthy():
+            if not self._full_reconcile_due():
+                logger.debug("USN live healthy — skip full agent scan")
+                return
+            logger.info("USN live — starting rare full reconcile")
+        try:
+            start_indexer_process(rebuild=False)
+            self._last_scan_ts = now
+            self._mark_full_reconcile()
+            logger.info("Agent spawned indexer scan")
+        except OSError:
+            logger.exception("Failed to spawn indexer")
+
+    def _roots(self) -> list[str]:
+        cfg = load_config()
+        db.ensure_db(cfg.resolved_database_path())
+        with db.db_connection(cfg.resolved_database_path(), readonly=True) as conn:
+            return [r.path for r in db.list_scan_roots(conn, enabled_only=True)]
+
+    def _start_watcher(self) -> None:
+        if self._watcher:
+            self._watcher.stop()
+            self._watcher = None
+        if not self.config.agent_watcher_enabled or not self.act_watch.isChecked():
+            return
+        # When elevated USN helper is active, keep watchdog as secondary fallback
+        # only if USN is not live — otherwise USN drives targeted updates.
+        if getattr(self.config, "ntfs_usn_live", False):
+            try:
+                from app.indexer.mft_service import is_helper_running
+
+                if is_helper_running():
+                    self._usn_active = True
+                    logger.info("USN helper running — watchdog optional fallback only")
+            except Exception:
+                self._usn_active = False
+        roots = self._roots()
+        self._watcher = DebouncedRootWatcher(
+            roots,
+            debounce_seconds=self.config.agent_watcher_debounce_seconds,
+            on_change=self._on_watcher_change,
+        )
+        self._watcher.start()
+
+    def _start_usn_poller(self) -> None:
+        if self._usn_timer:
+            self._usn_timer.stop()
+            self._usn_timer = None
+        if not getattr(self.config, "ntfs_usn_live", False):
+            self._usn_active = False
+            return
+        self._usn_timer = QTimer()
+        self._usn_timer.setInterval(3000)
+        self._usn_timer.timeout.connect(self._poll_usn_queue)
+        self._usn_timer.start()
+        logger.info("USN queue poller started")
+
+    def _poll_usn_queue(self) -> None:
+        if not self.act_auto.isChecked():
+            return
+        if not getattr(self.config, "ntfs_usn_live", False):
+            return
+        try:
+            from app.indexer.mft_service import consume_queue
+        except Exception:
+            return
+        events = consume_queue(max_items=300)
+        if not events:
+            return
+        paths: list[str] = []
+        seen: set[str] = set()
+        for ev in events:
+            path = ev.get("path")
+            if not path or not isinstance(path, str) or path in seen:
+                continue
+            seen.add(path)
+            paths.append(path)
+        if not paths:
+            return
+        self._usn_active = True
+        logger.info("USN queue: %d paths to reindex/delete", len(paths))
+        if len(paths) <= 200:
+            import threading
+
+            threading.Thread(
+                target=self._run_targeted_index,
+                args=(paths,),
+                daemon=True,
+                name="UsnTargetedIndexer",
+            ).start()
+        else:
+            self.request_scan(force=True)
+
+    def _on_watcher_change(self, paths: set[str] | None = None) -> None:
+        if not self.act_auto.isChecked():
+            return
+        if not paths:
+            self.request_scan(force=False)
+            return
+
+        logger.info("Watcher detected %d changed paths", len(paths))
+        if len(paths) <= 200:
+            import threading
+
+            threading.Thread(
+                target=self._run_targeted_index,
+                args=(list(paths),),
+                daemon=True,
+                name="TargetedIndexer",
+            ).start()
+        else:
+            self.request_scan(force=True)
+
+    def _run_targeted_index(self, paths: list[str]) -> None:
+        from app.indexer.indexer import Indexer, IndexerLock, IndexerLockError
+
+        lock = IndexerLock()
+        try:
+            lock.acquire()
+        except IndexerLockError:
+            logger.info("Indexer is busy — skip targeted update")
+            return
+        failed = False
+        try:
+            cfg = load_config()
+            indexer = Indexer(cfg)
+            stats = indexer.index_files(paths)
+            logger.info(
+                "Targeted index done: new=%d updated=%d deleted=%d unchanged=%d errors=%d",
+                stats.new,
+                stats.updated,
+                stats.deleted,
+                stats.unchanged,
+                stats.parse_errors,
+            )
+        except Exception:
+            logger.exception("Targeted index failed, fallback to scan")
+            failed = True
+        finally:
+            lock.release()
+        if failed:
+            self.request_scan(force=True)
+
+    def _toggle_watcher(self, enabled: bool) -> None:
+        self.config.agent_watcher_enabled = enabled
+        save_config(self.config)
+        self._start_watcher()
+
+    def reload_config(self) -> None:
+        self.config = load_config()
+        self._register_hotkey()
+        interval_ms = max(5, int(self.config.agent_scan_interval_minutes)) * 60 * 1000
+        self._scan_timer.setInterval(interval_ms)
+        self.act_watch.setChecked(self.config.agent_watcher_enabled)
+        self._start_watcher()
+        self._start_usn_poller()
+
+    def restart(self) -> None:
+        """Quit this agent process and start a fresh one."""
+        logger.info("Agent restart requested")
+        try:
+            self._hotkey.unregister()
+            if self._watcher:
+                self._watcher.stop()
+                self._watcher = None
+            if self._usn_timer:
+                self._usn_timer.stop()
+                self._usn_timer = None
+            # Free the lock before spawn so the new instance can acquire it.
+            _release_agent_lock()
+            self.tray.hide()
+            start_agent_process()
+        except Exception:
+            logger.exception("Failed to restart agent")
+        self.app.quit()
+
+    def shutdown(self) -> None:
+        self._hotkey.unregister()
+        if self._watcher:
+            self._watcher.stop()
+        if self._usn_timer:
+            self._usn_timer.stop()
+        _release_agent_lock()
+        self.tray.hide()
+        self.app.quit()
+
+    def run(self) -> int:
+        return self.app.exec()
+
+
+def main(argv: list[str] | None = None) -> int:
+    setup_logging("localsearch.agent", logfile="agent.log")
+    logging.getLogger("app").setLevel(logging.INFO)
+
+    if not _acquire_agent_lock():
+        logger.info("Agent already running")
+        # Still try to show GUI
+        try:
+            start_gui_process(show=True)
+        except OSError:
+            pass
+        return 0
+
+    # Sync autostart with config on start
+    cfg = load_config()
+    try:
+        if cfg.agent_autostart and not is_autostart_enabled():
+            enable_autostart()
+        elif not cfg.agent_autostart and is_autostart_enabled():
+            disable_autostart()
+    except Exception:
+        logger.debug("Autostart sync failed", exc_info=True)
+
+    agent = AgentApp()
+    return agent.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

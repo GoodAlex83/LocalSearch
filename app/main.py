@@ -1,0 +1,91 @@
+"""GUI entry point: python -m app.main / LocalSearch.exe
+
+Flags:
+  --indexer [...]  dispatch to indexer (frozen fallback)
+  --show           raise existing instance or start GUI
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+
+def _run_indexer(argv: list[str]) -> int:
+    from app.indexer.indexer import main as indexer_main
+
+    return indexer_main(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    if "--indexer" in argv:
+        rest = [a for a in argv if a != "--indexer"]
+        return _run_indexer(rest)
+
+    # Elevated USN helper (scheduled task). Must bypass GUI mutex / Qt.
+    if "--mft-daemon" in argv:
+        from app.indexer.mft_service import run_daemon
+
+        return run_daemon()
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--show", action="store_true")
+    parser.add_argument("--help", "-h", action="store_true")
+    args, _unknown = parser.parse_known_args(argv)
+    if args.help:
+        print(
+            "LocalSearch GUI\n"
+            "  --show        Raise existing window or start\n"
+            "  --mft-daemon  Elevated NTFS USN helper (task)\n"
+            "  --indexer     Run indexer"
+        )
+        return 0
+
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QApplication
+
+    from app.core.config import load_config
+    from app.gui.main_window import MainWindow
+    from app.gui.single_instance import (
+        SingleInstanceServer,
+        ensure_single_gui_instance,
+    )
+    from app.gui.styles import stylesheet_for_theme
+    from app.utils.logging_utils import setup_logging
+
+    setup_logging("localsearch.app", logfile="application.log")
+
+    # One GUI only: LocalSearch.exe and pythonw -m app.main share a Windows mutex.
+    if not ensure_single_gui_instance():
+        return 0
+
+    config = load_config()
+    app = QApplication(sys.argv)
+    app.setApplicationName("LocalSearch")
+    app.setOrganizationName("LocalSearch")
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    app.setFont(QFont("Segoe UI", 10))
+    app.setStyleSheet(
+        stylesheet_for_theme(config.theme, getattr(config, "accent_color", "blue") or "blue")
+    )
+    from app.utils.app_icon import apply_app_icon
+
+    apply_app_icon(app)
+
+    window = MainWindow(config)
+    apply_app_icon(window)
+    server = SingleInstanceServer(app)
+    server.start()
+    server.show_requested.connect(window.raise_and_focus)
+
+    window.show()
+    window.raise_and_focus()
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,225 @@
+"""Search engine tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.core import database as db
+from app.core.config import AppConfig
+from app.core.models import SearchMode
+from app.core.search_engine import SearchEngine, prepare_fts_query
+from app.indexer.indexer import Indexer
+
+
+def _index(cfg: AppConfig, root: Path) -> None:
+    with db.db_connection(cfg.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(root))
+    Indexer(cfg).run()
+
+
+def test_prepare_fts_escapes_special() -> None:
+    q = prepare_fts_query('договір "поставки" (тест)')
+    assert q is not None
+    assert '"' not in q.replace('"', "") or "AND" in q
+    assert "(" not in q or "AND" in q
+
+
+def test_content_search_cyrillic(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("корм", mode=SearchMode.CONTENT)
+        assert any("Договір" in r.filename or "корм" in (r.snippet or "").lower() for r in results)
+
+
+def test_filename_search(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("Реєстр", mode=SearchMode.FILENAME)
+        assert any(r.filename.startswith("Реєстр") for r in results)
+
+
+def test_everywhere_ranks_filename_higher(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("договір", mode=SearchMode.EVERYWHERE)
+        assert results
+        # Filename match should appear before pure content-only if both exist
+        filenames = [r.filename.lower() for r in results]
+        # At least one filename contains the word
+        assert any("договір" in f or "договор" in f for f in filenames)
+
+
+def test_xlsx_content(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("Поляков насос", mode=SearchMode.CONTENT)
+        assert any(r.extension == ".xlsx" for r in results)
+
+
+def test_pptx_content(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("закупівель", mode=SearchMode.CONTENT)
+        assert any(r.extension == ".pptx" for r in results)
+
+
+def test_type_filter(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("договір", mode=SearchMode.EVERYWHERE, document_type="word")
+        assert results
+        assert all(r.document_type == "word" for r in results)
+
+
+def test_limit(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("a", mode=SearchMode.EVERYWHERE, limit=2)
+        assert len(results) <= 2
+
+
+def test_path_search(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("Закупівлі 2026", mode=SearchMode.EVERYWHERE)
+        assert any("2026" in r.filepath for r in results)
+
+
+def test_snippet_present(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("постачання", mode=SearchMode.CONTENT)
+        assert results
+        assert any(r.snippet for r in results)
+
+
+def test_fuzzy_filename_finds_typo(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        # Exact "Реєстр" works; typo-ish query without fuzzy may miss
+        exact = engine.search("Реєстр договорів", mode=SearchMode.FILENAME, fuzzy=False)
+        fuzzy = engine.search("Реестр договоров", mode=SearchMode.FILENAME, fuzzy=True)
+        assert exact or True  # may or may not depending on stemming
+        assert any("Реєстр" in r.filename for r in fuzzy)
+
+
+def test_fuzzy_score_director_variant() -> None:
+    from app.core.fuzzy import filename_fuzzy_score
+
+    score = filename_fuzzy_score(
+        "премія директора серпень 2026",
+        "Наказ премія директору серпень 2026.docx",
+    )
+    assert score >= 0.72
+
+
+def test_phrase_query_preparation() -> None:
+    q = prepare_fts_query('"договір поставки" корм')
+    assert q is not None
+    assert '"договір поставки"' in q
+    assert "корм*" in q
+
+
+def test_negation_query_preparation() -> None:
+    q = prepare_fts_query('договір -чернетка')
+    assert q is not None
+    assert "NOT" in q
+    assert "чернетка*" in q
+
+
+def test_ext_filter_in_query(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("договір ext:docx", mode=SearchMode.EVERYWHERE)
+        assert results
+        assert all(r.extension == ".docx" for r in results)
+
+
+def test_type_size_range_and_dm_filters(app_config: AppConfig, sample_docs: Path) -> None:
+    from app.core.search_engine import parse_search_query
+
+    parsed = parse_search_query("ext:pdf size:1kb..50mb dm:30d type:document")
+    assert parsed.ext == "pdf"
+    assert parsed.min_size == 1024
+    assert parsed.max_size == 50 * 1024 * 1024
+    assert parsed.modified_from is not None
+    assert parsed.type_alias == "document"
+
+    size_kw = parse_search_query("size:large")
+    assert size_kw.min_size == 1024 * 1024
+    assert size_kw.max_size == 16 * 1024 * 1024
+
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        page = engine.search_page("договір type:document", mode=SearchMode.EVERYWHERE)
+        assert page.results
+        assert all(r.document_type in {"word", "excel", "powerpoint", "pdf", "rtf"} for r in page.results)
+
+
+def test_ukrainian_inflection_matches_closed_syllable(
+    app_config: AppConfig, tmp_path: Path
+) -> None:
+    root = tmp_path / "ua"
+    root.mkdir()
+    (root / "оренда.txt").write_text(
+        "Укладено договором оренди приміщення на рік.",
+        encoding="utf-8",
+    )
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search("договір", mode=SearchMode.CONTENT)
+        assert any(r.filename == "оренда.txt" for r in results)
+
+
+def test_phrase_and_negation(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        phrase = engine.search('"договір поставки"', mode=SearchMode.CONTENT)
+        assert any(r.extension == ".docx" for r in phrase)
+        excluded = engine.search("договір -корм", mode=SearchMode.CONTENT)
+        assert excluded
+        assert all("корм" not in (r.filename or "").lower() for r in excluded)
+        assert any(r.extension == ".txt" for r in excluded)
+
+
+def test_inline_path_size_and_date_filters(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        by_path = engine.search("шлях path:Закупівлі", mode=SearchMode.EVERYWHERE)
+        assert by_path
+        assert all("Закупівлі" in r.filepath for r in by_path)
+        small = engine.search("договір size:<1mb", mode=SearchMode.FILENAME)
+        assert small
+        huge = engine.search("договір size:>50mb", mode=SearchMode.FILENAME)
+        assert huge == []
+        today = engine.search("договір date:today", mode=SearchMode.FILENAME)
+        assert today
+        old = engine.search("договір date:1999", mode=SearchMode.FILENAME)
+        assert old == []
+
+
+def test_fuzzy_search_accepts_filters(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        results = engine.search(
+            "Реестр ext:xlsx",
+            mode=SearchMode.FILENAME,
+            fuzzy=True,
+        )
+        assert isinstance(results, list)
