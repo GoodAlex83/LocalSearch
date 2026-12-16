@@ -7,10 +7,11 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, Qt, QRunnable, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QRunnable, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QColor, QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractButton,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -28,6 +29,7 @@ from app.core.models import SearchMode, SearchResult
 from app.core.search_engine import SearchEngine, SearchPage, query_highlight_terms
 from app.gui.operator_completer import attach_operator_completer
 from app.gui.results_widget import ResultItemWidget
+from app.core.config import save_config
 from app.gui.styles import fs
 from app.utils.windows_utils import open_file, reveal_in_explorer
 
@@ -133,8 +135,15 @@ class SpotlightOverlay(QWidget):
         root.setContentsMargins(_SHADOW, _SHADOW - 6, _SHADOW, _SHADOW + 6)
         root.setSpacing(0)
 
+        self._drag_offset: QPoint | None = None
+        self._user_placed = (
+            int(getattr(config, "overlay_x", -1)) >= 0
+            and int(getattr(config, "overlay_y", -1)) >= 0
+        )
+
         card = QFrame()
         card.setObjectName("spotlightCard")
+        self._card = card
         shadow = QGraphicsDropShadowEffect(card)
         shadow.setBlurRadius(36)
         shadow.setOffset(0, 8)
@@ -173,6 +182,7 @@ class SpotlightOverlay(QWidget):
         self.btn_content = QPushButton("Вміст")
         mode_bar = QFrame()
         mode_bar.setObjectName("modeBar")
+        self._mode_bar = mode_bar
         mode_bar_layout = QHBoxLayout(mode_bar)
         mode_bar_layout.setContentsMargins(3, 3, 3, 3)
         mode_bar_layout.setSpacing(2)
@@ -188,8 +198,9 @@ class SpotlightOverlay(QWidget):
         mode_row.addWidget(mode_bar)
         self.btn_everywhere.setChecked(True)
         mode_row.addStretch(1)
-        self.hint = QLabel("Esc — сховати · Enter — відкрити · ↑↓ — вибір")
+        self.hint = QLabel("Перетягніть · Esc — сховати · Enter — відкрити · ↑↓ — вибір")
         self.hint.setObjectName("hintLabel")
+        self.hint.setCursor(Qt.CursorShape.SizeAllCursor)
         mode_row.addWidget(self.hint)
         card_layout.addLayout(mode_row)
 
@@ -202,6 +213,10 @@ class SpotlightOverlay(QWidget):
 
         root.addWidget(card)
 
+        # Drag from chrome (card / mode bar / hint), not from field/buttons/list.
+        for w in (self, card, mode_bar, self.hint):
+            w.installEventFilter(self)
+
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(max(50, int(config.search_debounce_ms)))
@@ -212,6 +227,54 @@ class SpotlightOverlay(QWidget):
         QShortcut(QKeySequence("Up"), self, activated=lambda: self._move(-1))
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._reveal_selected)
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self._reveal_selected)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton and self._is_drag_chrome(event):
+                self._drag_offset = (
+                    event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                )
+                self.grabMouse()
+                return True
+        return super().eventFilter(watched, event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            self.releaseMouse()
+            self._persist_position()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _is_drag_chrome(self, event: QMouseEvent) -> bool:
+        child = self.childAt(self.mapFromGlobal(event.globalPosition().toPoint()))
+        if child is None:
+            return True
+        if isinstance(child, (QLineEdit, QAbstractButton, QListWidget)):
+            return False
+        # Walk up: dragging from labels / empty card / mode bar chrome is OK.
+        w: QWidget | None = child
+        while w is not None and w is not self:
+            if isinstance(w, (QLineEdit, QAbstractButton, QListWidget)):
+                return False
+            w = w.parentWidget()
+        return True
+
+    def _persist_position(self) -> None:
+        pos = self.pos()
+        self._user_placed = True
+        self.config.overlay_x = int(pos.x())
+        self.config.overlay_y = int(pos.y())
+        try:
+            save_config(self.config)
+        except OSError:
+            logger.debug("Could not save overlay position", exc_info=True)
 
     def _set_mode(self, mode: SearchMode) -> None:
         self._mode = mode
@@ -246,16 +309,27 @@ class SpotlightOverlay(QWidget):
             h += self._card_layout.spacing() + rows + 16
         self.setFixedHeight(h)
 
-    def _center_on_screen(self) -> None:
+    def _place_on_screen(self, *, force_center: bool = False) -> None:
         screen = QApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
         self._fit_height()
         self.setFixedHeight(min(self.height(), int(geo.height() * 0.7)))
-        x = geo.x() + (geo.width() - self.width()) // 2
-        y = geo.y() + max(40, geo.height() // 5)
+        if force_center or not self._user_placed:
+            x = geo.x() + (geo.width() - self.width()) // 2
+            y = geo.y() + max(40, geo.height() // 5)
+        else:
+            x = int(getattr(self.config, "overlay_x", geo.x()))
+            y = int(getattr(self.config, "overlay_y", geo.y()))
+            # Keep the card fully on the available desktop.
+            x = min(max(geo.x(), x), geo.x() + geo.width() - self.width())
+            y = min(max(geo.y(), y), geo.y() + geo.height() - self.height())
         self.move(x, y)
+
+    def _center_on_screen(self) -> None:
+        """Keep height in sync; preserve user drag position when set."""
+        self._place_on_screen(force_center=False)
 
     def on_appearance_changed(self) -> None:
         self.setFixedWidth(fs(640) + 2 * _SHADOW)
@@ -266,7 +340,7 @@ class SpotlightOverlay(QWidget):
             self._center_on_screen()
 
     def raise_and_focus(self) -> None:
-        self._center_on_screen()
+        self._place_on_screen(force_center=not self._user_placed)
         self.show()
         self.raise_()
         self.activateWindow()

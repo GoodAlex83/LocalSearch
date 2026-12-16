@@ -260,20 +260,30 @@ class PortableUpdater:
         self._emit_progress(on_progress, "install", 94, "Встановлення файлів…")
 
         if self.is_windows:
-            kills = "\n".join(
-                f'taskkill /F /IM "{name}" > NUL 2>&1' for name in PROCESS_NAMES
-            )
-            agent_line = ""
-            if also_start_agent:
-                agent_exe = os.path.join(target_dir, "LocalSearchAgent.exe")
-                agent_line = f'start "" /B "{agent_exe}"\n'
-            script_path = os.path.join(self.temp_dir, "install_update.bat")
             ps_path = os.path.join(self.temp_dir, "install_update.ps1")
             gui_exe = os.path.join(target_dir, executable_name)
-            # Overwrite fails with ERROR 32 while a process still holds _internal
-            # DLLs. Rename-then-copy works on locked files; prefer that over
-            # robocopy retries that hang in a visible console.
+            agent_exe = os.path.join(target_dir, "LocalSearchAgent.exe")
+            kill_names = ", ".join(
+                f"'{name[:-4] if name.lower().endswith('.exe') else name}'"
+                for name in PROCESS_NAMES
+            )
+            start_agent = (
+                f"Start-Process -FilePath '{agent_exe}'\n"
+                if also_start_agent
+                else ""
+            )
+            # Single hidden PowerShell — no .bat/cmd/timeout (those flash consoles).
+            # Rename-then-copy for ERROR 32 when DLLs are still locked.
             ps_script = f"""$ErrorActionPreference = 'Continue'
+Start-Sleep -Seconds 2
+foreach ($n in @({kill_names})) {{
+  Get-Process -Name $n -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}}
+Start-Sleep -Seconds 1
+foreach ($n in @({kill_names})) {{
+  Get-Process -Name $n -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}}
+Start-Sleep -Seconds 1
 $src = '{extracted_dir}'
 $dst = '{target_dir}'
 $failed = @()
@@ -320,33 +330,35 @@ if ($failed.Count -gt 0) {{
 if (-not (Test-Path -LiteralPath (Join-Path $dst '{executable_name}'))) {{
   exit 1
 }}
+Start-Process -FilePath '{gui_exe}'
+{start_agent}Start-Sleep -Seconds 5
+Remove-Item -LiteralPath '{self.temp_dir}' -Recurse -Force -ErrorAction SilentlyContinue
 """
             with open(ps_path, "w", encoding="utf-8") as f:
                 f.write(ps_script)
-            script = f"""@echo off
-setlocal EnableExtensions
-timeout /t 2 /nobreak > NUL
-{kills}
-timeout /t 1 /nobreak > NUL
-{kills}
-timeout /t 1 /nobreak > NUL
-powershell -NoProfile -ExecutionPolicy Bypass -File "{ps_path}"
-if errorlevel 1 (
-  echo PowerShell copy failed > "{target_dir}\\update_failed.log"
-  exit /b 1
-)
-start "" "{gui_exe}"
-{agent_line}cd /d "{target_dir}"
-start /b cmd /c "timeout /t 5 /nobreak > NUL & rmdir /s /q "{self.temp_dir}""
-"""
-            with open(script_path, "w", encoding="utf-8") as f:
-                f.write(script)
-            # Hidden console — user should not see robocopy/cmd spam.
-            CREATE_NO_WINDOW = 0x08000000
-            DETACHED_PROCESS = 0x00000008
+            # CREATE_NO_WINDOW alone (not with DETACHED) — hides console host.
+            # -WindowStyle Hidden covers hosts that still allocate a window.
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0  # SW_HIDE
             subprocess.Popen(
-                [script_path],
-                creationflags=DETACHED_PROCESS | CREATE_NO_WINDOW,
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    ps_path,
+                ],
+                creationflags=create_no_window,
+                startupinfo=startupinfo,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
             )
         else:
             script_path = os.path.join(self.temp_dir, "install_update.sh")

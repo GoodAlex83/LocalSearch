@@ -137,6 +137,8 @@ class AppConfig:
     hide_to_tray_on_close: bool = True
     # Hotkey / tray «Показати пошук» opens compact overlay instead of full window
     overlay_on_hotkey: bool = True
+    overlay_x: int = -1  # -1 = center on screen
+    overlay_y: int = -1
     # Opt-in NTFS fast metadata (MFT enum / USN) — requires admin for volume handle
     ntfs_fast_index: bool = False
     ntfs_usn_live: bool = False
