@@ -6,11 +6,12 @@
 
 ## Встановлення (один файл)
 
-1. Завантажте **[LocalSearch_Installer.exe](https://pub-220a0e66afa04cf2967c9e64be00f07c.r2.dev/LocalSearch_Installer.exe)**
+1. Завантажте **[LocalSearch_Installer.exe](https://github.com/GoodAlex83/LocalSearch/releases/latest/download/LocalSearch_Installer.exe)**  
+   (запасне дзеркало: [CDN / R2](https://pub-220a0e66afa04cf2967c9e64be00f07c.r2.dev/LocalSearch_Installer.exe))
 2. Запустіть → у меню **«Встановити / оновити»** → **«Встановити»**
 3. Дочекайтесь завантаження й розпакування — програма стартує сама
 
-Докладно (SmartScreen, видалення): **[INSTALL.md](INSTALL.md)**
+Докладно (SmartScreen, видалення): **[INSTALL.md](INSTALL.md)** · [усі релізи](https://github.com/GoodAlex83/LocalSearch/releases)
 
 ## Активація швидкого пошуку
 
