@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -36,6 +37,8 @@ PROCESS_NAMES = (EXE_NAME, AGENT_EXE, "LocalSearchIndexer.exe")
 StatusCb = Callable[[str], None]
 ProgressCb = Callable[[int], None]
 
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def _noop_status(_msg: str) -> None:
     pass
@@ -43,6 +46,61 @@ def _noop_status(_msg: str) -> None:
 
 def _noop_progress(_pct: int) -> None:
     pass
+
+
+def _hidden_startupinfo() -> subprocess.STARTUPINFO | None:
+    """Hide console windows for child processes on Windows."""
+    if sys.platform != "win32":
+        return None
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 0  # SW_HIDE
+    return info
+
+
+def _run_hidden(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """subprocess.run with no console flash."""
+    kwargs.setdefault("stdout", subprocess.DEVNULL)
+    kwargs.setdefault("stderr", subprocess.DEVNULL)
+    kwargs.setdefault("check", False)
+    if sys.platform == "win32":
+        kwargs.setdefault("creationflags", _CREATE_NO_WINDOW)
+        kwargs.setdefault("startupinfo", _hidden_startupinfo())
+    return subprocess.run(args, **kwargs)
+
+
+def _popen_gui(args: list[str], *, cwd: str | None = None) -> subprocess.Popen[Any]:
+    """Start a GUI exe without attaching a console window."""
+    kwargs: dict[str, Any] = {"cwd": cwd}
+    if sys.platform == "win32":
+        # DETACHED_PROCESS avoids a console; CREATE_NO_WINDOW for safety.
+        kwargs["creationflags"] = _CREATE_NO_WINDOW | getattr(
+            subprocess, "DETACHED_PROCESS", 0
+        )
+        kwargs["startupinfo"] = _hidden_startupinfo()
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
+        kwargs["stdin"] = subprocess.DEVNULL
+        kwargs["close_fds"] = True
+    return subprocess.Popen(args, **kwargs)
+
+
+def format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+def estimate_remaining(elapsed_s: float, pct: int) -> str | None:
+    if pct < 8 or elapsed_s < 1.0:
+        return None
+    remaining = elapsed_s * (100.0 - pct) / float(pct)
+    if remaining < 0:
+        return None
+    return format_elapsed(remaining)
 
 
 def _appdata_dir() -> str:
@@ -120,10 +178,8 @@ def create_desktop_shortcut(exe_path: str, work_dir: str) -> str | None:
         "$s.Save()"
     )
     try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-            check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        _run_hidden(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
         )
         return shortcut if os.path.isfile(shortcut) else None
     except OSError:
@@ -138,13 +194,7 @@ def _stop_mft_helper_task() -> None:
         ["schtasks", "/End", "/TN", "LocalSearchMftHelper"],
         ["schtasks", "/Change", "/TN", "LocalSearchMftHelper", "/DISABLE"],
     ):
-        subprocess.run(
-            args,
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        _run_hidden(args)
 
 
 def _exe_is_locked(path: str) -> bool:
@@ -251,25 +301,15 @@ def _kill_app_processes(target_dir: str | None = None) -> None:
         return
     _stop_mft_helper_task()
     for name in PROCESS_NAMES:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/IM", name],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        _run_hidden(["taskkill", "/F", "/T", "/IM", name])
     # Dev launches (pythonw -m app.main) must not keep an old GUI after install.
     ps = (
         "Get-CimInstance Win32_Process -Filter \"name='python.exe' OR name='pythonw.exe'\" "
         "| Where-Object { $_.CommandLine -match 'app\\.main|mft_service|mft-daemon' } "
         "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     )
-    subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+    _run_hidden(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
     )
     exe_path = os.path.join(target_dir or default_install_dir(), EXE_NAME)
     if _exe_is_locked(exe_path):
@@ -373,7 +413,20 @@ def download_and_install(
             manifest = fetch_json_url(update_object_url(base, "version.json"))
             progress(15)
             status("Завантаження update.zip…")
-            download_http_file(update_object_url(base, "update.zip"), zip_path)
+
+            def on_dl(done: int, total: int) -> None:
+                if total > 0:
+                    frac = min(1.0, done / float(total))
+                    progress(15 + int(frac * 40))
+                else:
+                    # Unknown size — nudge bar by megabytes downloaded.
+                    progress(min(54, 15 + max(0, done // (2 * 1024 * 1024))))
+
+            download_http_file(
+                update_object_url(base, "update.zip"),
+                zip_path,
+                progress_callback=on_dl,
+            )
             progress(55)
 
         version_path = os.path.join(target_dir, "version.json")
@@ -382,7 +435,9 @@ def download_and_install(
 
         status("Розпакування…")
         with zipfile.ZipFile(zip_path, "r") as zip_ref:
-            for item in zip_ref.namelist():
+            members = zip_ref.namelist()
+            total_members = max(1, len(members))
+            for idx, item in enumerate(members):
                 lower = item.replace("\\", "/").lower()
                 base_name = lower.rsplit("/", 1)[-1]
                 if base_name == "config.json" and os.path.isfile(
@@ -392,7 +447,12 @@ def download_and_install(
                 if lower.startswith("data/") or lower.startswith("logs/"):
                     continue
                 zip_ref.extract(item, target_dir)
-        os.remove(zip_path)
+                if idx % 25 == 0 or idx + 1 == total_members:
+                    progress(55 + int(25 * (idx + 1) / total_members))
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
         progress(80)
 
         version = str(manifest.get("version") or "1.0.0")
@@ -441,28 +501,18 @@ def download_and_install(
 
         # Re-enable NTFS helper task if it existed (disabled during unlock).
         if sys.platform == "win32":
-            subprocess.run(
-                ["schtasks", "/Change", "/TN", "LocalSearchMftHelper", "/ENABLE"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+            _run_hidden(
+                ["schtasks", "/Change", "/TN", "LocalSearchMftHelper", "/ENABLE"]
             )
-            subprocess.run(
-                ["schtasks", "/Run", "/TN", "LocalSearchMftHelper"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            _run_hidden(["schtasks", "/Run", "/TN", "LocalSearchMftHelper"])
 
         if start_app and os.path.isfile(exe_path):
             status("Запуск LocalSearch…")
-            subprocess.Popen([exe_path], cwd=target_dir)
+            _popen_gui([exe_path], cwd=target_dir)
         agent = os.path.join(target_dir, AGENT_EXE)
         if start_agent and os.path.isfile(agent):
             status("Запуск фонового агента…")
-            subprocess.Popen([agent], cwd=target_dir)
+            _popen_gui([agent], cwd=target_dir)
 
         progress(100)
         msg = f"Встановлено у {target_dir} (v{version})"
@@ -617,8 +667,8 @@ def run_gui() -> int:
 
     root = tk.Tk()
     root.title(f"{APP_NAME} — Встановлення")
-    root.geometry("520x560")
-    root.minsize(480, 520)
+    root.geometry("520x640")
+    root.minsize(480, 600)
     root.configure(bg=BG)
     root.resizable(False, False)
 
@@ -636,7 +686,7 @@ def run_gui() -> int:
         "Blue.Horizontal.TProgressbar",
         troughcolor=BORDER,
         background=ACCENT,
-        thickness=10,
+        thickness=16,
     )
 
     container = ttk.Frame(root, style="TFrame", padding=24)
@@ -840,24 +890,82 @@ def run_gui() -> int:
             else:
                 lbl.configure(text=f"○  {i + 1}. {title}", fg=MUTED, font=("Segoe UI", 10))
 
-    install_status = tk.StringVar(value="Натисніть «Встановити», щоб почати.")
-    install_prog = ttk.Progressbar(
-        install_fr, style="Blue.Horizontal.TProgressbar", mode="determinate", maximum=100
+    progress_card = tk.Frame(
+        install_fr, bg=CARD, highlightbackground=BORDER, highlightthickness=1
     )
-    install_prog.pack(fill="x", pady=(4, 4))
+    progress_card.pack(fill="x", pady=(0, 8))
+    progress_inner = tk.Frame(progress_card, bg=CARD, padx=12, pady=12)
+    progress_inner.pack(fill="x")
+
+    pct_row = tk.Frame(progress_inner, bg=CARD)
+    pct_row.pack(fill="x")
+    install_pct = tk.StringVar(value="0%")
+    install_time = tk.StringVar(value="Час: —")
     tk.Label(
-        install_fr,
+        pct_row,
+        textvariable=install_pct,
+        bg=CARD,
+        fg=FG,
+        font=("Segoe UI Semibold", 14),
+        anchor="w",
+    ).pack(side="left")
+    tk.Label(
+        pct_row,
+        textvariable=install_time,
+        bg=CARD,
+        fg=MUTED,
+        font=("Segoe UI", 10),
+        anchor="e",
+    ).pack(side="right")
+
+    install_prog = ttk.Progressbar(
+        progress_inner,
+        style="Blue.Horizontal.TProgressbar",
+        mode="determinate",
+        maximum=100,
+    )
+    install_prog.pack(fill="x", pady=(8, 6))
+
+    install_status = tk.StringVar(value="Натисніть «Встановити», щоб почати.")
+    tk.Label(
+        progress_inner,
         textvariable=install_status,
-        bg=BG,
+        bg=CARD,
         fg=MUTED,
         font=("Segoe UI", 9),
-        wraplength=460,
+        wraplength=440,
         justify="left",
         anchor="w",
-    ).pack(fill="x", pady=(0, 8))
+    ).pack(fill="x")
 
     install_btns = tk.Frame(install_fr, bg=BG)
     install_btns.pack(fill="x", side="bottom")
+
+    install_timer: dict[str, Any] = {"start": 0.0, "job": None, "pct": 0}
+
+    def _refresh_install_clock() -> None:
+        if not busy["v"] or not install_timer["start"]:
+            return
+        elapsed = time.monotonic() - float(install_timer["start"])
+        pct = int(install_timer["pct"])
+        eta = estimate_remaining(elapsed, pct)
+        if eta:
+            install_time.set(f"Минуло {format_elapsed(elapsed)} · залишилось ≈ {eta}")
+        else:
+            install_time.set(f"Минуло {format_elapsed(elapsed)}")
+        install_timer["job"] = root.after(250, _refresh_install_clock)
+
+    def _stop_install_clock(*, final: bool = False) -> None:
+        job = install_timer.get("job")
+        if job is not None:
+            try:
+                root.after_cancel(job)
+            except Exception:
+                pass
+            install_timer["job"] = None
+        if final and install_timer["start"]:
+            elapsed = time.monotonic() - float(install_timer["start"])
+            install_time.set(f"Завершено за {format_elapsed(elapsed)}")
 
     def ui_status(msg: str) -> None:
         root.after(0, lambda: install_status.set(msg))
@@ -866,17 +974,22 @@ def run_gui() -> int:
         clamped = max(0, min(100, pct))
 
         def apply() -> None:
+            install_timer["pct"] = clamped
             install_prog.configure(value=clamped)
+            install_pct.set(f"{clamped}%")
             paint_steps(_step_index_for_progress(clamped))
 
         root.after(0, apply)
 
     def on_install_done(ok: bool, message: str, target: str) -> None:
         set_busy(False)
+        _stop_install_clock(final=True)
         install_btn.configure(state="normal")
         back_btn.configure(state="normal")
         if ok:
             paint_steps(len(INSTALL_STEPS))
+            install_pct.set("100%")
+            install_prog.configure(value=100)
             last_install_dir["v"] = target
             messagebox.showinfo(
                 APP_NAME,
@@ -899,8 +1012,13 @@ def run_gui() -> int:
         install_btn.configure(state="disabled")
         back_btn.configure(state="disabled")
         install_prog.configure(value=0)
+        install_pct.set("0%")
         paint_steps(0)
         install_status.set("Початок…")
+        install_timer["start"] = time.monotonic()
+        install_timer["pct"] = 0
+        install_time.set("Минуло 0:00")
+        _refresh_install_clock()
 
         def worker() -> None:
             ok, msg = download_and_install(
@@ -1013,36 +1131,100 @@ def run_gui() -> int:
         anchor="w",
     ).pack(fill="x")
 
+    un_progress_card = tk.Frame(
+        un_fr, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+    )
+    un_progress_card.pack(fill="x", pady=(0, 8))
+    un_progress_inner = tk.Frame(un_progress_card, bg=CARD, padx=12, pady=12)
+    un_progress_inner.pack(fill="x")
+    un_pct_row = tk.Frame(un_progress_inner, bg=CARD)
+    un_pct_row.pack(fill="x")
+    un_pct = tk.StringVar(value="0%")
+    un_time = tk.StringVar(value="Час: —")
+    tk.Label(
+        un_pct_row,
+        textvariable=un_pct,
+        bg=CARD,
+        fg=FG,
+        font=("Segoe UI Semibold", 14),
+        anchor="w",
+    ).pack(side="left")
+    tk.Label(
+        un_pct_row,
+        textvariable=un_time,
+        bg=CARD,
+        fg=MUTED,
+        font=("Segoe UI", 10),
+        anchor="e",
+    ).pack(side="right")
     un_status = tk.StringVar(value="")
     un_prog = ttk.Progressbar(
-        un_fr, style="Blue.Horizontal.TProgressbar", mode="determinate", maximum=100
+        un_progress_inner,
+        style="Blue.Horizontal.TProgressbar",
+        mode="determinate",
+        maximum=100,
     )
-    un_prog.pack(fill="x", pady=(4, 4))
+    un_prog.pack(fill="x", pady=(8, 6))
     tk.Label(
-        un_fr,
+        un_progress_inner,
         textvariable=un_status,
-        bg=BG,
+        bg=CARD,
         fg=MUTED,
         font=("Segoe UI", 9),
-        wraplength=460,
+        wraplength=440,
         justify="left",
         anchor="w",
-    ).pack(fill="x", pady=(0, 12))
+    ).pack(fill="x")
 
     un_btns = tk.Frame(un_fr, bg=BG)
     un_btns.pack(fill="x", side="bottom")
+
+    un_timer: dict[str, Any] = {"start": 0.0, "job": None, "pct": 0}
+
+    def _refresh_un_clock() -> None:
+        if not busy["v"] or not un_timer["start"]:
+            return
+        elapsed = time.monotonic() - float(un_timer["start"])
+        eta = estimate_remaining(elapsed, int(un_timer["pct"]))
+        if eta:
+            un_time.set(f"Минуло {format_elapsed(elapsed)} · залишилось ≈ {eta}")
+        else:
+            un_time.set(f"Минуло {format_elapsed(elapsed)}")
+        un_timer["job"] = root.after(250, _refresh_un_clock)
+
+    def _stop_un_clock(*, final: bool = False) -> None:
+        job = un_timer.get("job")
+        if job is not None:
+            try:
+                root.after_cancel(job)
+            except Exception:
+                pass
+            un_timer["job"] = None
+        if final and un_timer["start"]:
+            elapsed = time.monotonic() - float(un_timer["start"])
+            un_time.set(f"Завершено за {format_elapsed(elapsed)}")
 
     def un_ui_status(msg: str) -> None:
         root.after(0, lambda: un_status.set(msg))
 
     def un_ui_progress(pct: int) -> None:
-        root.after(0, lambda: un_prog.configure(value=max(0, min(100, pct))))
+        clamped = max(0, min(100, pct))
+
+        def apply() -> None:
+            un_timer["pct"] = clamped
+            un_prog.configure(value=clamped)
+            un_pct.set(f"{clamped}%")
+
+        root.after(0, apply)
 
     def on_un_done(ok: bool, message: str) -> None:
         set_busy(False)
+        _stop_un_clock(final=True)
         un_btn.configure(state="normal")
         un_back.configure(state="normal")
         if ok:
+            un_pct.set("100%")
+            un_prog.configure(value=100)
             messagebox.showinfo(APP_NAME, message)
             show("home")
         else:
@@ -1068,7 +1250,12 @@ def run_gui() -> int:
         un_btn.configure(state="disabled")
         un_back.configure(state="disabled")
         un_prog.configure(value=0)
+        un_pct.set("0%")
         un_status.set("Початок…")
+        un_timer["start"] = time.monotonic()
+        un_timer["pct"] = 0
+        un_time.set("Минуло 0:00")
+        _refresh_un_clock()
 
         def worker() -> None:
             ok, msg = uninstall(
