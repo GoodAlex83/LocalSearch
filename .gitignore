@@ -19,12 +19,9 @@ __pycache__/
 .mypy_cache/
 *.egg-info/
 
-# Local app data / IDE
+# Local app data / runtime
 logs/
 data/
-.cursor/
-.idea/
-.vscode/
 *.db
 *.db-wal
 *.db-shm
