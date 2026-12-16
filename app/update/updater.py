@@ -269,14 +269,44 @@ class PortableUpdater:
                 agent_line = f'start "" "{agent_exe}"\n'
             script_path = os.path.join(self.temp_dir, "install_update.bat")
             gui_exe = os.path.join(target_dir, executable_name)
+            # xcopy /C used to skip locked LocalSearch.exe while still writing
+            # version.json — UI stayed old but showed the new version number.
+            # Rename-then-copy unlocks the path even when an elevated zombie
+            # still holds the old image; robocopy retries the rest.
             script = f"""@echo off
+setlocal EnableExtensions
 timeout /t 2 /nobreak > NUL
 {kills}
 timeout /t 1 /nobreak > NUL
-xcopy /Y /E /H /C /I "{extracted_dir}\\*" "{target_dir}" > NUL
+{kills}
+timeout /t 1 /nobreak > NUL
+
+REM Swap locked executables first (rename works while overwrite often fails)
+for %%F in (LocalSearch.exe LocalSearchAgent.exe LocalSearchIndexer.exe) do (
+  if exist "{extracted_dir}\\%%F" (
+    if exist "{target_dir}\\%%F" (
+      del /f /q "{target_dir}\\%%F.old" > NUL 2>&1
+      ren "{target_dir}\\%%F" "%%F.old" > NUL 2>&1
+    )
+    copy /y "{extracted_dir}\\%%F" "{target_dir}\\%%F" > NUL
+    if exist "{target_dir}\\%%F" del /f /q "{target_dir}\\%%F.old" > NUL 2>&1
+  )
+)
+
+robocopy "{extracted_dir}" "{target_dir}" /E /R:8 /W:1 /NFL /NDL /NJH /NJS /NP > NUL
+set RC=%ERRORLEVEL%
+if %RC% GEQ 8 (
+  echo Update copy failed with robocopy code %RC% > "{target_dir}\\update_failed.log"
+)
+
+if not exist "{gui_exe}" (
+  echo Missing {executable_name} after update > "{target_dir}\\update_failed.log"
+  exit /b 1
+)
+
 start "" "{gui_exe}"
 {agent_line}cd /d "{target_dir}"
-start /b cmd /c "timeout /t 3 /nobreak > NUL & rmdir /s /q "{self.temp_dir}""
+start /b cmd /c "timeout /t 5 /nobreak > NUL & rmdir /s /q "{self.temp_dir}""
 """
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(script)
