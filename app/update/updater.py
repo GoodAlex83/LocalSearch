@@ -27,54 +27,6 @@ logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[..., None]
 
-# #region agent log
-_DEBUG_LOG = r"C:\Projects\Search\.cursor\debug-ac5c14.log"
-
-
-def _dbg_log(location: str, hypothesis_id: str, data: dict) -> None:
-    try:
-        import json
-        import time
-
-        payload = {
-            "sessionId": "ac5c14",
-            "timestamp": int(time.time() * 1000),
-            "location": location,
-            "hypothesisId": hypothesis_id,
-            "message": location,
-            "data": data,
-            "runId": "update",
-        }
-        with open(_DEBUG_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-
-
-def _living_process_names() -> list[dict]:
-    if platform.system() != "Windows":
-        return []
-    try:
-        out = subprocess.check_output(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            text=True,
-            errors="ignore",
-            creationflags=0x08000000,
-        )
-    except Exception:
-        return []
-    rows: list[dict] = []
-    for line in out.splitlines():
-        if "LocalSearch" not in line:
-            continue
-        parts = [p.strip().strip('"') for p in line.split(",")]
-        if len(parts) >= 2:
-            rows.append({"name": parts[0], "pid": parts[1]})
-    return rows
-
-
-# #endregion
-
 
 def version_key(version: str) -> tuple[int, ...]:
     """Parse dotted version for ordering; non-numeric parts become 0."""
@@ -308,18 +260,6 @@ class PortableUpdater:
         self._emit_progress(on_progress, "install", 94, "Встановлення файлів…")
 
         if self.is_windows:
-            # #region agent log
-            _dbg_log(
-                "apply_update_and_restart:windows",
-                "H-A",
-                {
-                    "target": target_dir,
-                    "extracted": extracted_dir,
-                    "also_start_agent": also_start_agent,
-                    "living": _living_process_names(),
-                },
-            )
-            # #endregion
             kills = "\n".join(
                 f'taskkill /F /IM "{name}" > NUL 2>&1' for name in PROCESS_NAMES
             )
@@ -330,21 +270,13 @@ class PortableUpdater:
             script_path = os.path.join(self.temp_dir, "install_update.bat")
             ps_path = os.path.join(self.temp_dir, "install_update.ps1")
             gui_exe = os.path.join(target_dir, executable_name)
-            dbg_log = r"C:\Projects\Search\.cursor\debug-ac5c14.log"
-            # Robocopy overwrite fails with ERROR 32 while an elevated zombie still
-            # holds _internal DLLs. Rename-then-copy works on locked files; do that
-            # in PowerShell instead of retrying robocopy forever.
+            # Overwrite fails with ERROR 32 while a process still holds _internal
+            # DLLs. Rename-then-copy works on locked files; prefer that over
+            # robocopy retries that hang in a visible console.
             ps_script = f"""$ErrorActionPreference = 'Continue'
 $src = '{extracted_dir}'
 $dst = '{target_dir}'
-$dbg = '{dbg_log}'
-function D($hid,$msg,$data) {{
-  $o = @{{sessionId='ac5c14';timestamp=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();location='install_update.ps1';hypothesisId=$hid;message=$msg;data=$data;runId='update'}}
-  ($o | ConvertTo-Json -Compress -Depth 6) | Add-Content -Path $dbg -Encoding utf8
-}}
-$alive = @(Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match 'LocalSearch' }} | ForEach-Object {{ @{{pid=$_.ProcessId; name=$_.Name; path=$_.ExecutablePath}} }})
-D 'H-A' 'before copy: living LocalSearch processes' @{{processes=$alive}}
-$copied=0; $renamed=0; $failed=@()
+$failed = @()
 Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {{
   $rel = $_.FullName.Substring($src.Length).TrimStart('\\','/')
   if ($rel -match '^(config\\.json|\\.env|data\\\\|logs\\\\|keys\\\\)') {{ return }}
@@ -354,7 +286,7 @@ Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {{
   $ok = $false
   try {{
     Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
-    $ok = $true; $copied++
+    $ok = $true
   }} catch {{
     $bak = $target + '.old'
     Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
@@ -368,8 +300,7 @@ Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {{
     for ($i = 0; $i -lt 6 -and -not $ok; $i++) {{
       try {{
         Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
-        $ok = $true; $copied++
-        if ($renamedOk) {{ $renamed++ }}
+        $ok = $true
         Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
       }} catch {{
         Start-Sleep -Milliseconds (50 * ($i + 1))
@@ -383,17 +314,12 @@ Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {{
     }}
   }}
 }}
-$lib = Join-Path $dst '_internal\\libssl-3.dll'
-$libInfo = if (Test-Path -LiteralPath $lib) {{ Get-Item -LiteralPath $lib | Select-Object Length, LastWriteTime }} else {{ $null }}
-D 'H-B' 'copy finished' @{{copied=$copied; renamed=$renamed; failedCount=$failed.Count; failed=$failed[0..19]; libssl=$libInfo}}
 if ($failed.Count -gt 0) {{
   $failed | Set-Content -Path (Join-Path $dst 'update_failed.log') -Encoding utf8
 }}
 if (-not (Test-Path -LiteralPath (Join-Path $dst '{executable_name}'))) {{
-  D 'H-C' 'missing gui exe after copy' @{{}}
   exit 1
 }}
-D 'H-C' 'starting gui' @{{exe='{gui_exe}'}}
 """
             with open(ps_path, "w", encoding="utf-8") as f:
                 f.write(ps_script)
