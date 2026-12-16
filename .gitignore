@@ -31,6 +31,10 @@ data/
 agent.lock
 indexer.lock
 
+# Internal / planning (do not publish)
+Завдання.md
+*.plan.md
+
 # OS junk
 Thumbs.db
 Desktop.ini

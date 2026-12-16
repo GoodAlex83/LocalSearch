@@ -590,14 +590,35 @@ CARD = "#ffffff"
 BORDER = "#e2e8f0"
 
 
+INSTALL_STEPS = (
+    "Підготовка",
+    "Завантаження",
+    "Розпакування",
+    "Налаштування",
+    "Запуск",
+)
+
+
+def _step_index_for_progress(pct: int) -> int:
+    if pct < 10:
+        return 0
+    if pct < 55:
+        return 1
+    if pct < 80:
+        return 2
+    if pct < 95:
+        return 3
+    return 4
+
+
 def run_gui() -> int:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title(f"{APP_NAME} Installer")
-    root.geometry("480x420")
-    root.minsize(440, 380)
+    root.title(f"{APP_NAME} — Встановлення")
+    root.geometry("520x560")
+    root.minsize(480, 520)
     root.configure(bg=BG)
     root.resizable(False, False)
 
@@ -611,22 +632,11 @@ def run_gui() -> int:
     style.configure("TLabel", background=BG, foreground=FG, font=("Segoe UI", 10))
     style.configure("Title.TLabel", background=BG, foreground=FG, font=("Segoe UI Semibold", 18))
     style.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 10))
-    style.configure("Card.TLabel", background=CARD, foreground=FG, font=("Segoe UI", 10))
-    style.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9))
-    style.configure("Accent.TButton", font=("Segoe UI Semibold", 10), padding=(14, 8))
-    style.map(
-        "Accent.TButton",
-        background=[("active", ACCENT_HOVER), ("!disabled", ACCENT)],
-        foreground=[("!disabled", "#ffffff")],
-    )
-    style.configure("Ghost.TButton", font=("Segoe UI", 10), padding=(12, 6))
-    style.configure("TCheckbutton", background=CARD, foreground=FG, font=("Segoe UI", 10))
-    style.configure("TEntry", padding=6)
     style.configure(
         "Blue.Horizontal.TProgressbar",
         troughcolor=BORDER,
         background=ACCENT,
-        thickness=8,
+        thickness=10,
     )
 
     container = ttk.Frame(root, style="TFrame", padding=24)
@@ -644,17 +654,7 @@ def run_gui() -> int:
     def set_busy(flag: bool) -> None:
         busy["v"] = flag
 
-    # ----- Home -----
-    home = ttk.Frame(container, style="TFrame")
-    frames["home"] = home
-    ttk.Label(home, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
-    ttk.Label(
-        home,
-        text="Встановлення з Cloudflare R2",
-        style="Sub.TLabel",
-    ).pack(anchor="w", pady=(4, 28))
-
-    def mk_primary(parent: ttk.Frame, text: str, cmd: Any) -> tk.Button:
+    def mk_primary(parent: tk.Misc, text: str, cmd: Any) -> tk.Button:
         btn = tk.Button(
             parent,
             text=text,
@@ -673,7 +673,7 @@ def run_gui() -> int:
         btn.pack(fill="x", pady=(0, 10))
         return btn
 
-    def mk_secondary(parent: ttk.Frame, text: str, cmd: Any) -> tk.Button:
+    def mk_secondary(parent: tk.Misc, text: str, cmd: Any) -> tk.Button:
         btn = tk.Button(
             parent,
             text=text,
@@ -693,8 +693,38 @@ def run_gui() -> int:
         btn.pack(fill="x", pady=(0, 10))
         return btn
 
+    # ----- Home (головне меню) -----
+    home = ttk.Frame(container, style="TFrame")
+    frames["home"] = home
+    ttk.Label(home, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
+    ttk.Label(
+        home,
+        text="Один файл — повне встановлення на цей ПК",
+        style="Sub.TLabel",
+    ).pack(anchor="w", pady=(4, 8))
+
+    menu_card = tk.Frame(home, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    menu_card.pack(fill="x", pady=(12, 16))
+    menu_inner = tk.Frame(menu_card, bg=CARD, padx=14, pady=12)
+    menu_inner.pack(fill="x")
+    for line in (
+        "1. Натисніть «Встановити / оновити»",
+        "2. За потреби змініть папку й параметри",
+        "3. Дочекайтесь завантаження й розпакування",
+        "4. Програма запуститься автоматично",
+    ):
+        tk.Label(
+            menu_inner,
+            text=line,
+            bg=CARD,
+            fg=FG,
+            font=("Segoe UI", 10),
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=2)
+
     mk_primary(home, "Встановити / оновити", lambda: show("install"))
-    mk_secondary(home, "Видалити", lambda: show("uninstall"))
+    mk_secondary(home, "Видалити програму", lambda: show("uninstall"))
     mk_secondary(home, "Вихід", root.destroy)
 
     # ----- Install -----
@@ -703,12 +733,12 @@ def run_gui() -> int:
     ttk.Label(install_fr, text="Встановлення", style="Title.TLabel").pack(anchor="w")
     ttk.Label(
         install_fr,
-        text="Оберіть папку та параметри",
+        text="Крок 1 з 2 — папка та параметри",
         style="Sub.TLabel",
-    ).pack(anchor="w", pady=(4, 16))
+    ).pack(anchor="w", pady=(4, 12))
 
     path_card = tk.Frame(install_fr, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-    path_card.pack(fill="x", pady=(0, 12))
+    path_card.pack(fill="x", pady=(0, 10))
     path_inner = tk.Frame(path_card, bg=CARD, padx=12, pady=12)
     path_inner.pack(fill="x")
     tk.Label(path_inner, text="Папка встановлення", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(
@@ -717,15 +747,14 @@ def run_gui() -> int:
     path_row = tk.Frame(path_inner, bg=CARD)
     path_row.pack(fill="x", pady=(6, 0))
     path_var = tk.StringVar(value=default_install_dir())
-    path_entry = tk.Entry(
+    tk.Entry(
         path_row,
         textvariable=path_var,
         font=("Segoe UI", 10),
         relief="solid",
         bd=1,
         highlightthickness=0,
-    )
-    path_entry.pack(side="left", fill="x", expand=True, ipady=6)
+    ).pack(side="left", fill="x", expand=True, ipady=6)
 
     def browse_path() -> None:
         chosen = filedialog.askdirectory(initialdir=path_var.get() or default_install_dir())
@@ -746,7 +775,7 @@ def run_gui() -> int:
     ).pack(side="left", padx=(8, 0))
 
     opts = tk.Frame(install_fr, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-    opts.pack(fill="x", pady=(0, 12))
+    opts.pack(fill="x", pady=(0, 10))
     opts_inner = tk.Frame(opts, bg=CARD, padx=12, pady=10)
     opts_inner.pack(fill="x")
     shortcut_var = tk.BooleanVar(value=True)
@@ -763,7 +792,7 @@ def run_gui() -> int:
     ).pack(fill="x")
     tk.Checkbutton(
         opts_inner,
-        text="Запустити фоновий агент після встановлення",
+        text="Запустити фоновий агент (трей + гаряча клавіша)",
         variable=agent_var,
         bg=CARD,
         fg=FG,
@@ -772,7 +801,46 @@ def run_gui() -> int:
         anchor="w",
     ).pack(fill="x", pady=(4, 0))
 
-    install_status = tk.StringVar(value="")
+    steps_card = tk.Frame(install_fr, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    steps_card.pack(fill="x", pady=(0, 8))
+    steps_inner = tk.Frame(steps_card, bg=CARD, padx=12, pady=10)
+    steps_inner.pack(fill="x")
+    tk.Label(
+        steps_inner,
+        text="Процес встановлення",
+        bg=CARD,
+        fg=MUTED,
+        font=("Segoe UI", 9),
+        anchor="w",
+    ).pack(fill="x", pady=(0, 6))
+    step_labels: list[tk.Label] = []
+    for i, title in enumerate(INSTALL_STEPS, start=1):
+        lbl = tk.Label(
+            steps_inner,
+            text=f"○  {i}. {title}",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 10),
+            anchor="w",
+        )
+        lbl.pack(fill="x", pady=1)
+        step_labels.append(lbl)
+
+    def paint_steps(active: int) -> None:
+        for i, lbl in enumerate(step_labels):
+            title = INSTALL_STEPS[i]
+            if i < active:
+                lbl.configure(text=f"●  {i + 1}. {title}", fg="#15803d", font=("Segoe UI", 10))
+            elif i == active:
+                lbl.configure(
+                    text=f"●  {i + 1}. {title}",
+                    fg=ACCENT,
+                    font=("Segoe UI Semibold", 10),
+                )
+            else:
+                lbl.configure(text=f"○  {i + 1}. {title}", fg=MUTED, font=("Segoe UI", 10))
+
+    install_status = tk.StringVar(value="Натисніть «Встановити», щоб почати.")
     install_prog = ttk.Progressbar(
         install_fr, style="Blue.Horizontal.TProgressbar", mode="determinate", maximum=100
     )
@@ -783,10 +851,10 @@ def run_gui() -> int:
         bg=BG,
         fg=MUTED,
         font=("Segoe UI", 9),
-        wraplength=420,
+        wraplength=460,
         justify="left",
         anchor="w",
-    ).pack(fill="x", pady=(0, 12))
+    ).pack(fill="x", pady=(0, 8))
 
     install_btns = tk.Frame(install_fr, bg=BG)
     install_btns.pack(fill="x", side="bottom")
@@ -795,17 +863,28 @@ def run_gui() -> int:
         root.after(0, lambda: install_status.set(msg))
 
     def ui_progress(pct: int) -> None:
-        root.after(0, lambda: install_prog.configure(value=max(0, min(100, pct))))
+        clamped = max(0, min(100, pct))
+
+        def apply() -> None:
+            install_prog.configure(value=clamped)
+            paint_steps(_step_index_for_progress(clamped))
+
+        root.after(0, apply)
 
     def on_install_done(ok: bool, message: str, target: str) -> None:
         set_busy(False)
         install_btn.configure(state="normal")
         back_btn.configure(state="normal")
         if ok:
+            paint_steps(len(INSTALL_STEPS))
             last_install_dir["v"] = target
-            messagebox.showinfo(APP_NAME, message)
+            messagebox.showinfo(
+                APP_NAME,
+                f"{message}\n\nГотово. Можна користуватись пошуком.",
+            )
             show("home")
         else:
+            paint_steps(0)
             messagebox.showerror(APP_NAME, message)
 
     def do_install() -> None:
@@ -820,6 +899,7 @@ def run_gui() -> int:
         install_btn.configure(state="disabled")
         back_btn.configure(state="disabled")
         install_prog.configure(value=0)
+        paint_steps(0)
         install_status.set("Початок…")
 
         def worker() -> None:
@@ -837,7 +917,7 @@ def run_gui() -> int:
 
     back_btn = tk.Button(
         install_btns,
-        text="Назад",
+        text="Назад до меню",
         command=lambda: show("home") if not busy["v"] else None,
         bg=CARD,
         fg=FG,
@@ -944,7 +1024,7 @@ def run_gui() -> int:
         bg=BG,
         fg=MUTED,
         font=("Segoe UI", 9),
-        wraplength=420,
+        wraplength=460,
         justify="left",
         anchor="w",
     ).pack(fill="x", pady=(0, 12))
@@ -1004,7 +1084,7 @@ def run_gui() -> int:
 
     un_back = tk.Button(
         un_btns,
-        text="Назад",
+        text="Назад до меню",
         command=lambda: show("home") if not busy["v"] else None,
         bg=CARD,
         fg=FG,
