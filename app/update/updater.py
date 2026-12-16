@@ -27,6 +27,54 @@ logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[..., None]
 
+# #region agent log
+_DEBUG_LOG = r"C:\Projects\Search\.cursor\debug-ac5c14.log"
+
+
+def _dbg_log(location: str, hypothesis_id: str, data: dict) -> None:
+    try:
+        import json
+        import time
+
+        payload = {
+            "sessionId": "ac5c14",
+            "timestamp": int(time.time() * 1000),
+            "location": location,
+            "hypothesisId": hypothesis_id,
+            "message": location,
+            "data": data,
+            "runId": "update",
+        }
+        with open(_DEBUG_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _living_process_names() -> list[dict]:
+    if platform.system() != "Windows":
+        return []
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            text=True,
+            errors="ignore",
+            creationflags=0x08000000,
+        )
+    except Exception:
+        return []
+    rows: list[dict] = []
+    for line in out.splitlines():
+        if "LocalSearch" not in line:
+            continue
+        parts = [p.strip().strip('"') for p in line.split(",")]
+        if len(parts) >= 2:
+            rows.append({"name": parts[0], "pid": parts[1]})
+    return rows
+
+
+# #endregion
+
 
 def version_key(version: str) -> tuple[int, ...]:
     """Parse dotted version for ordering; non-numeric parts become 0."""
@@ -260,19 +308,95 @@ class PortableUpdater:
         self._emit_progress(on_progress, "install", 94, "Встановлення файлів…")
 
         if self.is_windows:
+            # #region agent log
+            _dbg_log(
+                "apply_update_and_restart:windows",
+                "H-A",
+                {
+                    "target": target_dir,
+                    "extracted": extracted_dir,
+                    "also_start_agent": also_start_agent,
+                    "living": _living_process_names(),
+                },
+            )
+            # #endregion
             kills = "\n".join(
                 f'taskkill /F /IM "{name}" > NUL 2>&1' for name in PROCESS_NAMES
             )
             agent_line = ""
             if also_start_agent:
                 agent_exe = os.path.join(target_dir, "LocalSearchAgent.exe")
-                agent_line = f'start "" "{agent_exe}"\n'
+                agent_line = f'start "" /B "{agent_exe}"\n'
             script_path = os.path.join(self.temp_dir, "install_update.bat")
+            ps_path = os.path.join(self.temp_dir, "install_update.ps1")
             gui_exe = os.path.join(target_dir, executable_name)
-            # xcopy /C used to skip locked LocalSearch.exe while still writing
-            # version.json — UI stayed old but showed the new version number.
-            # Rename-then-copy unlocks the path even when an elevated zombie
-            # still holds the old image; robocopy retries the rest.
+            dbg_log = r"C:\Projects\Search\.cursor\debug-ac5c14.log"
+            # Robocopy overwrite fails with ERROR 32 while an elevated zombie still
+            # holds _internal DLLs. Rename-then-copy works on locked files; do that
+            # in PowerShell instead of retrying robocopy forever.
+            ps_script = f"""$ErrorActionPreference = 'Continue'
+$src = '{extracted_dir}'
+$dst = '{target_dir}'
+$dbg = '{dbg_log}'
+function D($hid,$msg,$data) {{
+  $o = @{{sessionId='ac5c14';timestamp=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();location='install_update.ps1';hypothesisId=$hid;message=$msg;data=$data;runId='update'}}
+  ($o | ConvertTo-Json -Compress -Depth 6) | Add-Content -Path $dbg -Encoding utf8
+}}
+$alive = @(Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match 'LocalSearch' }} | ForEach-Object {{ @{{pid=$_.ProcessId; name=$_.Name; path=$_.ExecutablePath}} }})
+D 'H-A' 'before copy: living LocalSearch processes' @{{processes=$alive}}
+$copied=0; $renamed=0; $failed=@()
+Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {{
+  $rel = $_.FullName.Substring($src.Length).TrimStart('\\','/')
+  if ($rel -match '^(config\\.json|\\.env|data\\\\|logs\\\\|keys\\\\)') {{ return }}
+  $target = Join-Path $dst $rel
+  $dir = Split-Path -Parent $target
+  if (-not (Test-Path -LiteralPath $dir)) {{ New-Item -ItemType Directory -Path $dir -Force | Out-Null }}
+  $ok = $false
+  try {{
+    Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
+    $ok = $true; $copied++
+  }} catch {{
+    $bak = $target + '.old'
+    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+    $renamedOk = $false
+    try {{
+      if (Test-Path -LiteralPath $target) {{
+        Rename-Item -LiteralPath $target -NewName ([IO.Path]::GetFileName($bak)) -Force -ErrorAction Stop
+        $renamedOk = $true
+      }}
+    }} catch {{ }}
+    for ($i = 0; $i -lt 6 -and -not $ok; $i++) {{
+      try {{
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
+        $ok = $true; $copied++
+        if ($renamedOk) {{ $renamed++ }}
+        Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+      }} catch {{
+        Start-Sleep -Milliseconds (50 * ($i + 1))
+      }}
+    }}
+    if (-not $ok) {{
+      $failed += $rel
+      if ($renamedOk -and (Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $target)) {{
+        try {{ Rename-Item -LiteralPath $bak -NewName ([IO.Path]::GetFileName($target)) -Force }} catch {{ }}
+      }}
+    }}
+  }}
+}}
+$lib = Join-Path $dst '_internal\\libssl-3.dll'
+$libInfo = if (Test-Path -LiteralPath $lib) {{ Get-Item -LiteralPath $lib | Select-Object Length, LastWriteTime }} else {{ $null }}
+D 'H-B' 'copy finished' @{{copied=$copied; renamed=$renamed; failedCount=$failed.Count; failed=$failed[0..19]; libssl=$libInfo}}
+if ($failed.Count -gt 0) {{
+  $failed | Set-Content -Path (Join-Path $dst 'update_failed.log') -Encoding utf8
+}}
+if (-not (Test-Path -LiteralPath (Join-Path $dst '{executable_name}'))) {{
+  D 'H-C' 'missing gui exe after copy' @{{}}
+  exit 1
+}}
+D 'H-C' 'starting gui' @{{exe='{gui_exe}'}}
+"""
+            with open(ps_path, "w", encoding="utf-8") as f:
+                f.write(ps_script)
             script = f"""@echo off
 setlocal EnableExtensions
 timeout /t 2 /nobreak > NUL
@@ -280,38 +404,24 @@ timeout /t 2 /nobreak > NUL
 timeout /t 1 /nobreak > NUL
 {kills}
 timeout /t 1 /nobreak > NUL
-
-REM Swap locked executables first (rename works while overwrite often fails)
-for %%F in (LocalSearch.exe LocalSearchAgent.exe LocalSearchIndexer.exe) do (
-  if exist "{extracted_dir}\\%%F" (
-    if exist "{target_dir}\\%%F" (
-      del /f /q "{target_dir}\\%%F.old" > NUL 2>&1
-      ren "{target_dir}\\%%F" "%%F.old" > NUL 2>&1
-    )
-    copy /y "{extracted_dir}\\%%F" "{target_dir}\\%%F" > NUL
-    if exist "{target_dir}\\%%F" del /f /q "{target_dir}\\%%F.old" > NUL 2>&1
-  )
-)
-
-robocopy "{extracted_dir}" "{target_dir}" /E /R:8 /W:1 /NFL /NDL /NJH /NJS /NP > NUL
-set RC=%ERRORLEVEL%
-if %RC% GEQ 8 (
-  echo Update copy failed with robocopy code %RC% > "{target_dir}\\update_failed.log"
-)
-
-if not exist "{gui_exe}" (
-  echo Missing {executable_name} after update > "{target_dir}\\update_failed.log"
+powershell -NoProfile -ExecutionPolicy Bypass -File "{ps_path}"
+if errorlevel 1 (
+  echo PowerShell copy failed > "{target_dir}\\update_failed.log"
   exit /b 1
 )
-
 start "" "{gui_exe}"
 {agent_line}cd /d "{target_dir}"
 start /b cmd /c "timeout /t 5 /nobreak > NUL & rmdir /s /q "{self.temp_dir}""
 """
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(script)
+            # Hidden console — user should not see robocopy/cmd spam.
+            CREATE_NO_WINDOW = 0x08000000
             DETACHED_PROCESS = 0x00000008
-            subprocess.Popen([script_path], creationflags=DETACHED_PROCESS)
+            subprocess.Popen(
+                [script_path],
+                creationflags=DETACHED_PROCESS | CREATE_NO_WINDOW,
+            )
         else:
             script_path = os.path.join(self.temp_dir, "install_update.sh")
             with open(script_path, "w", encoding="utf-8") as f:
