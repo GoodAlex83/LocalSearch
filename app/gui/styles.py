@@ -550,6 +550,26 @@ QSplitter::handle {{
 QMessageBox {{
     background: {t.bg};
 }}
+QWidget#spotlightOverlay {{
+    background: transparent;
+}}
+QFrame#spotlightCard {{
+    background: {t.surface_raised};
+    border: 1px solid {t.border_strong};
+    border-radius: 18px;
+}}
+QWidget#spotlightOverlay QListWidget#resultsList {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+QWidget#spotlightOverlay QListWidget#resultsList::item {{
+    border-radius: 10px;
+    padding: 2px;
+}}
+QWidget#spotlightOverlay QListWidget#resultsList::item:selected {{
+    background: {t.selection};
+}}
 """
 
 

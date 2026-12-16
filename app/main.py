@@ -52,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         SingleInstanceServer,
         ensure_single_gui_instance,
     )
+    from app.gui.spotlight_overlay import SpotlightOverlay
     from app.gui.styles import stylesheet_for_theme
     from app.utils.logging_utils import setup_logging
 
@@ -77,12 +78,29 @@ def main(argv: list[str] | None = None) -> int:
 
     window = MainWindow(config)
     apply_app_icon(window)
+    overlay = SpotlightOverlay(window, config)
+    use_overlay = bool(getattr(config, "overlay_on_hotkey", True))
+
+    def on_show_requested() -> None:
+        if use_overlay:
+            overlay.raise_and_focus()
+        else:
+            window.raise_and_focus()
+
     server = SingleInstanceServer(app)
     server.start()
-    server.show_requested.connect(window.raise_and_focus)
+    server.show_requested.connect(on_show_requested)
 
-    window.show()
-    window.raise_and_focus()
+    # First-run / direct launch: full window. Hotkey/--show: compact overlay.
+    if not config.first_run_completed:
+        window.show()
+        window.raise_and_focus()
+    elif args.show and use_overlay:
+        window.hide()
+        overlay.raise_and_focus()
+    else:
+        window.show()
+        window.raise_and_focus()
 
     return app.exec()
 

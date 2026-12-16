@@ -53,6 +53,9 @@ class SearchWidget(QWidget):
         self.search_field.setMinimumHeight(52)
         self.search_field.textChanged.connect(self._on_text)
         self.search_field.returnPressed.connect(self._emit_query)
+        from app.gui.operator_completer import attach_operator_completer
+
+        attach_operator_completer(self.search_field)
         hero_layout.addWidget(self.search_field)
 
         meta_row = QHBoxLayout()

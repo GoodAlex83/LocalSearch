@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 class SearchWorkerSignals(QObject):
     finished = Signal(object, bool, bool, int)  # SearchPage|list, has_more, reset, query_id
+    partial = Signal(object, int)  # SearchPage, query_id — name-first EVERYWHERE
     error = Signal(str, int)
 
 
@@ -61,6 +62,8 @@ class SearchRunnable(QRunnable):
         reset: bool,
         query_id: int,
         signals: SearchWorkerSignals,
+        *,
+        fast_only: bool = False,
     ) -> None:
         super().__init__()
         self.db_path = db_path
@@ -72,11 +75,20 @@ class SearchRunnable(QRunnable):
         self.reset = reset
         self.query_id = query_id
         self.signals = signals
+        self.fast_only = fast_only
 
     def run(self) -> None:
         try:
             with db.db_connection(self.db_path, readonly=True) as conn:
                 engine = SearchEngine(conn)
+                if self.fast_only:
+                    page = engine.search_filename_fast(
+                        self.query,
+                        document_type=self.doc_type,
+                        limit=min(20, self.limit),
+                    )
+                    self.signals.partial.emit(page, self.query_id)
+                    return
                 page = engine.search_page(
                     self.query,
                     mode=self.mode,
@@ -112,8 +124,10 @@ class MainWindow(QMainWindow):
 
         self._thread_pool = QThreadPool.globalInstance()
         self._query_id = 0
+        self._full_for_query: int | None = None
         self._search_signals = SearchWorkerSignals()
         self._search_signals.finished.connect(self._on_search_finished)
+        self._search_signals.partial.connect(self._on_search_partial)
         self._search_signals.error.connect(self._on_search_error)
         self._offset = 0
         self._last_query: tuple[str, SearchMode, str] | None = None
@@ -417,6 +431,24 @@ class MainWindow(QMainWindow):
         text, mode, doc_type = self._last_query
         limit = self.config.search_limit
         self._query_id += 1
+        qid = self._query_id
+        if reset:
+            self._full_for_query = None
+        # Progressive: quick filename hits first for EVERYWHERE on a fresh query.
+        if reset and mode == SearchMode.EVERYWHERE and self._offset == 0:
+            fast = SearchRunnable(
+                db_path=self.db_path,
+                query=text,
+                mode=mode,
+                doc_type=doc_type,
+                limit=limit,
+                offset=0,
+                reset=True,
+                query_id=qid,
+                signals=self._search_signals,
+                fast_only=True,
+            )
+            self._thread_pool.start(fast)
         runnable = SearchRunnable(
             db_path=self.db_path,
             query=text,
@@ -425,16 +457,29 @@ class MainWindow(QMainWindow):
             limit=limit,
             offset=self._offset,
             reset=reset,
-            query_id=self._query_id,
+            query_id=qid,
             signals=self._search_signals,
         )
         self._thread_pool.start(runnable)
+
+    def _on_search_partial(self, page: object, query_id: int) -> None:
+        if query_id != self._query_id or self._full_for_query == query_id:
+            return
+        query = self._last_query[0] if self._last_query else ""
+        if not isinstance(page, SearchPage):
+            return
+        self.results.set_highlight_terms(query_highlight_terms(query))
+        self.results.set_results(page.results, has_more=True, similar=[])
+        self.search.set_result_count(len(page.results), has_more=True)
+        first = page.results[0] if page.results else None
+        self.preview_pane.show_result(first, self.db_path, query=query)
 
     def _on_search_finished(
         self, page: object, has_more: bool, reset: bool, query_id: int
     ) -> None:
         if query_id != self._query_id:
             return
+        self._full_for_query = query_id
         query = self._last_query[0] if self._last_query else ""
         if isinstance(page, SearchPage):
             primary, similar = page.results, page.similar

@@ -497,6 +497,23 @@ class SearchEngine:
             return merged
         return page.results
 
+    def search_filename_fast(
+        self,
+        query: str,
+        *,
+        document_type: str = "all",
+        limit: int = 20,
+    ) -> SearchPage:
+        """Quick filename-only pass for progressive EVERYWHERE UI (no similar)."""
+        return self.search_page(
+            query,
+            mode=SearchMode.FILENAME,
+            document_type=document_type,
+            limit=limit,
+            offset=0,
+            include_similar=False,
+        )
+
     def search_page(
         self,
         query: str,

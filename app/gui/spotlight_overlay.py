@@ -1,0 +1,368 @@
+"""Compact Spotlight-style overlay opened by tray hotkey."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QObject, Qt, QRunnable, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.core import database as db
+from app.core.models import SearchMode, SearchResult
+from app.core.search_engine import SearchEngine, SearchPage, query_highlight_terms
+from app.gui.operator_completer import attach_operator_completer
+from app.gui.results_widget import ResultItemWidget
+from app.utils.windows_utils import open_file, reveal_in_explorer
+
+if TYPE_CHECKING:
+    from app.core.config import AppConfig
+    from app.gui.main_window import MainWindow
+
+logger = logging.getLogger(__name__)
+
+
+class _OverlaySignals(QObject):
+    finished = Signal(object, bool, int)  # SearchPage, has_more, query_id
+    partial = Signal(object, int)  # SearchPage, query_id
+    error = Signal(str, int)
+
+
+class _OverlaySearchJob(QRunnable):
+    def __init__(
+        self,
+        db_path: Path,
+        query: str,
+        mode: SearchMode,
+        doc_type: str,
+        limit: int,
+        query_id: int,
+        signals: _OverlaySignals,
+        *,
+        fast_only: bool = False,
+    ) -> None:
+        super().__init__()
+        self.db_path = db_path
+        self.query = query
+        self.mode = mode
+        self.doc_type = doc_type
+        self.limit = limit
+        self.query_id = query_id
+        self.signals = signals
+        self.fast_only = fast_only
+
+    def run(self) -> None:
+        try:
+            with db.db_connection(self.db_path, readonly=True) as conn:
+                engine = SearchEngine(conn)
+                if self.fast_only:
+                    page = engine.search_filename_fast(
+                        self.query,
+                        document_type=self.doc_type,
+                        limit=min(20, self.limit),
+                    )
+                    self.signals.partial.emit(page, self.query_id)
+                    return
+                page = engine.search_page(
+                    self.query,
+                    mode=self.mode,
+                    document_type=self.doc_type,
+                    limit=self.limit + 1,
+                    offset=0,
+                    include_similar=self.mode != SearchMode.CONTENT,
+                )
+            has_more = len(page.results) > self.limit
+            trimmed = SearchPage(
+                results=page.results[: self.limit],
+                similar=page.similar,
+            )
+            self.signals.finished.emit(trimmed, has_more, self.query_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Overlay search failed: %s", exc)
+            self.signals.error.emit(str(exc), self.query_id)
+
+
+class SpotlightOverlay(QWidget):
+    """Centered compact search bar + results list."""
+
+    def __init__(self, main_window: MainWindow, config: AppConfig) -> None:
+        super().__init__(None)
+        self._main = main_window
+        self.config = config
+        self.db_path = config.resolved_database_path()
+        self._query_id = 0
+        self._full_for_query: int | None = None
+        self._pool = QThreadPool.globalInstance()
+        self._signals = _OverlaySignals()
+        self._signals.finished.connect(self._on_finished)
+        self._signals.partial.connect(self._on_partial)
+        self._signals.error.connect(self._on_error)
+
+        self.setObjectName("spotlightOverlay")
+        self.setWindowTitle("LocalSearch")
+        flags = (
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setFixedWidth(640)
+        self.setMinimumHeight(72)
+        self.setMaximumHeight(480)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        card = QFrame()
+        card.setObjectName("spotlightCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.search_field = QLineEdit()
+        self.search_field.setObjectName("searchField")
+        self.search_field.setPlaceholderText(
+            'Пошук…  ext:pdf  type:document  size:1mb..10mb  dm:7d'
+        )
+        self.search_field.setClearButtonEnabled(True)
+        self.search_field.setMinimumHeight(44)
+        self.search_field.textChanged.connect(self._on_text)
+        self.search_field.returnPressed.connect(self._open_selected)
+        attach_operator_completer(self.search_field)
+        top.addWidget(self.search_field, 1)
+
+        self.btn_expand = QPushButton("Розгорнути")
+        self.btn_expand.setObjectName("ghostButton")
+        self.btn_expand.clicked.connect(self.expand_to_main)
+        top.addWidget(self.btn_expand)
+        card_layout.addLayout(top)
+
+        mode_row = QHBoxLayout()
+        self._mode = SearchMode.EVERYWHERE
+        self.btn_everywhere = QPushButton("Усюди")
+        self.btn_name = QPushButton("Назва")
+        self.btn_content = QPushButton("Вміст")
+        for btn, mode in (
+            (self.btn_everywhere, SearchMode.EVERYWHERE),
+            (self.btn_name, SearchMode.FILENAME),
+            (self.btn_content, SearchMode.CONTENT),
+        ):
+            btn.setObjectName("modeButton")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, m=mode: self._set_mode(m))
+            mode_row.addWidget(btn)
+        self.btn_everywhere.setChecked(True)
+        mode_row.addStretch(1)
+        self.hint = QLabel("Esc — сховати · Enter — відкрити · ↑↓ — вибір")
+        self.hint.setObjectName("hintLabel")
+        mode_row.addWidget(self.hint)
+        card_layout.addLayout(mode_row)
+
+        self.list = QListWidget()
+        self.list.setObjectName("resultsList")
+        self.list.setUniformItemSizes(False)
+        self.list.itemActivated.connect(lambda _i: self._open_selected())
+        self.list.setVisible(False)
+        card_layout.addWidget(self.list, 1)
+
+        root.addWidget(card)
+
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(max(50, int(config.search_debounce_ms)))
+        self._debounce.timeout.connect(self._run_search)
+
+        QShortcut(QKeySequence("Escape"), self, activated=self.hide_overlay)
+        QShortcut(QKeySequence("Down"), self, activated=lambda: self._move(1))
+        QShortcut(QKeySequence("Up"), self, activated=lambda: self._move(-1))
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._reveal_selected)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self._reveal_selected)
+
+    def _set_mode(self, mode: SearchMode) -> None:
+        self._mode = mode
+        self.btn_everywhere.setChecked(mode == SearchMode.EVERYWHERE)
+        self.btn_name.setChecked(mode == SearchMode.FILENAME)
+        self.btn_content.setChecked(mode == SearchMode.CONTENT)
+        self._run_search()
+
+    def _on_text(self, _text: str) -> None:
+        self._debounce.start()
+
+    def _center_on_screen(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        self.adjustSize()
+        w, h = self.width(), min(self.sizeHint().height(), 480)
+        self.setFixedHeight(max(120, h) if self.list.isVisible() else 120)
+        x = geo.x() + (geo.width() - self.width()) // 2
+        y = geo.y() + max(40, geo.height() // 5)
+        self.move(x, y)
+
+    def raise_and_focus(self) -> None:
+        self._center_on_screen()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                hwnd = int(self.winId())
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                user32.ShowWindow(hwnd, 9)
+                fg = user32.GetForegroundWindow()
+                fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+                cur_tid = kernel32.GetCurrentThreadId()
+                attached = False
+                if fg_tid and fg_tid != cur_tid:
+                    attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+                if attached:
+                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                logger.debug("Overlay force-foreground failed", exc_info=True)
+        self.search_field.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.search_field.selectAll()
+
+    def hide_overlay(self) -> None:
+        self.hide()
+
+    def expand_to_main(self) -> None:
+        text = self.search_field.text()
+        self.hide()
+        self._main.raise_and_focus()
+        if text.strip():
+            self._main.search.search_field.setText(text)
+            self._main.search.focus_search()
+
+    def _run_search(self) -> None:
+        text = self.search_field.text().strip()
+        min_chars = max(1, int(getattr(self.config, "search_min_chars", 3)))
+        if len(text) < min_chars:
+            self.list.clear()
+            self.list.setVisible(False)
+            self.setFixedHeight(120)
+            self._center_on_screen()
+            return
+
+        self._query_id += 1
+        qid = self._query_id
+        self._full_for_query = None
+        limit = min(40, int(self.config.search_limit))
+
+        if self._mode == SearchMode.EVERYWHERE:
+            fast = _OverlaySearchJob(
+                self.db_path,
+                text,
+                self._mode,
+                "all",
+                limit,
+                qid,
+                self._signals,
+                fast_only=True,
+            )
+            self._pool.start(fast)
+
+        full = _OverlaySearchJob(
+            self.db_path,
+            text,
+            self._mode,
+            "all",
+            limit,
+            qid,
+            self._signals,
+            fast_only=False,
+        )
+        self._pool.start(full)
+
+    def _fill_list(self, page: SearchPage, *, query: str) -> None:
+        self.list.clear()
+        terms = query_highlight_terms(query)
+        rows = list(page.results) + list(page.similar)
+        for result in rows:
+            item = QListWidgetItem(self.list)
+            widget = ResultItemWidget(result, highlight_terms=terms)
+            item.setSizeHint(widget.sizeHint())
+            item.setData(Qt.ItemDataRole.UserRole, result)
+            self.list.addItem(item)
+            self.list.setItemWidget(item, widget)
+        visible = self.list.count() > 0
+        self.list.setVisible(visible)
+        if visible:
+            self.list.setCurrentRow(0)
+            self.setFixedHeight(min(480, 120 + min(8, self.list.count()) * 56))
+        else:
+            self.setFixedHeight(120)
+        self._center_on_screen()
+
+    def _on_partial(self, page: object, query_id: int) -> None:
+        if query_id != self._query_id or self._full_for_query == query_id:
+            return
+        if isinstance(page, SearchPage):
+            self._fill_list(page, query=self.search_field.text())
+
+    def _on_finished(self, page: object, _has_more: bool, query_id: int) -> None:
+        if query_id != self._query_id:
+            return
+        self._full_for_query = query_id
+        if isinstance(page, SearchPage):
+            self._fill_list(page, query=self.search_field.text())
+
+    def _on_error(self, err: str, query_id: int) -> None:
+        if query_id != self._query_id:
+            return
+        logger.warning("Overlay search error: %s", err)
+
+    def _selected(self) -> SearchResult | None:
+        item = self.list.currentItem()
+        if item is None:
+            return None
+        data = item.data(Qt.ItemDataRole.UserRole)
+        return data if isinstance(data, SearchResult) else None
+
+    def _move(self, delta: int) -> None:
+        if self.list.count() <= 0:
+            return
+        row = max(0, min(self.list.count() - 1, self.list.currentRow() + delta))
+        self.list.setCurrentRow(row)
+
+    def _open_selected(self) -> None:
+        result = self._selected()
+        if result is None:
+            self._run_search()
+            return
+        try:
+            open_file(result.filepath)
+            self.hide_overlay()
+        except OSError:
+            logger.exception("Open from overlay failed")
+
+    def _reveal_selected(self) -> None:
+        result = self._selected()
+        if result is None:
+            return
+        try:
+            reveal_in_explorer(result.filepath)
+        except OSError:
+            logger.exception("Reveal from overlay failed")

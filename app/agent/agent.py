@@ -201,7 +201,10 @@ class AgentApp:
         try:
             from app.indexer.mft_service import is_helper_running
 
-            return bool(is_helper_running())
+            ok = bool(is_helper_running())
+            if ok:
+                self._usn_active = True
+            return ok
         except Exception:
             return False
 
@@ -294,15 +297,18 @@ class AgentApp:
             self._watcher = None
         if not self.config.agent_watcher_enabled or not self.act_watch.isChecked():
             return
-        # When elevated USN helper is active, keep watchdog as secondary fallback
-        # only if USN is not live — otherwise USN drives targeted updates.
+        # When elevated USN helper is healthy, skip watchdog entirely (Everything-like idle).
         if getattr(self.config, "ntfs_usn_live", False):
             try:
                 from app.indexer.mft_service import is_helper_running
 
                 if is_helper_running():
                     self._usn_active = True
-                    logger.info("USN helper running — watchdog optional fallback only")
+                    logger.info(
+                        "USN helper running — skipping DebouncedRootWatcher "
+                        "(targeted updates from USN queue only)"
+                    )
+                    return
             except Exception:
                 self._usn_active = False
         roots = self._roots()

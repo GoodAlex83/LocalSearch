@@ -134,6 +134,8 @@ class AppConfig:
     # When USN live is healthy, full --scan only this often (hours). 0 = never auto.
     agent_usn_reconcile_hours: int = 24
     hide_to_tray_on_close: bool = True
+    # Hotkey / tray «Показати пошук» opens compact overlay instead of full window
+    overlay_on_hotkey: bool = True
     # Opt-in NTFS fast metadata (MFT enum / USN) — requires admin for volume handle
     ntfs_fast_index: bool = False
     ntfs_usn_live: bool = False

@@ -223,3 +223,21 @@ def test_fuzzy_search_accepts_filters(app_config: AppConfig, sample_docs: Path) 
             fuzzy=True,
         )
         assert isinstance(results, list)
+
+
+def test_search_filename_fast(app_config: AppConfig, sample_docs: Path) -> None:
+    _index(app_config, sample_docs)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn)
+        page = engine.search_filename_fast("договір", limit=10)
+        assert page.similar == []
+        assert len(page.results) <= 10
+        assert any(
+            "договір" in r.filename.lower() or "договор" in r.filename.lower()
+            for r in page.results
+        )
+
+
+def test_overlay_on_hotkey_default() -> None:
+    cfg = AppConfig()
+    assert cfg.overlay_on_hotkey is True
