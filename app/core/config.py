@@ -112,6 +112,7 @@ class AppConfig:
     max_content_file_size_mb: int = 50
     theme: str = "light"  # light | dark | dark_gray | system
     accent_color: str = "blue"  # blue | indigo | teal | orange | rose
+    ui_font_scale: int = 100  # 90 | 100 | 115 | 130 (%)
     auto_index_on_start: bool = False
     excluded_directories: list[str] = field(
         default_factory=lambda: list(DEFAULT_EXCLUDED_DIRECTORIES)

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -32,7 +33,12 @@ from app.gui.preview_widget import PreviewPaneWidget
 from app.gui.results_widget import ResultsWidget
 from app.gui.search_widget import SearchWidget
 from app.gui.settings_dialog import SettingsDialog
-from app.gui.styles import stylesheet_for_theme
+from app.gui.styles import (
+    apply_appearance,
+    current_tokens,
+    normalize_font_scale,
+    step_font_scale,
+)
 from app.indexer.indexer import is_indexer_running
 from app.utils.windows_utils import (
     copy_text_to_clipboard_qt,
@@ -136,20 +142,19 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(28, 20, 28, 16)
-        layout.setSpacing(14)
+        layout.setContentsMargins(24, 14, 24, 12)
+        layout.setSpacing(12)
 
         brand_row = QHBoxLayout()
         brand_row.setContentsMargins(4, 0, 4, 0)
-        brand_col = QVBoxLayout()
-        brand_col.setSpacing(0)
+        brand_row.setSpacing(8)
         title = QLabel("LocalSearch")
         title.setObjectName("titleLabel")
-        brand_col.addWidget(title)
-        subtitle = QLabel("Швидкий пошук файлів на цьому ПК")
+        brand_row.addWidget(title, 0, Qt.AlignmentFlag.AlignBaseline)
+        subtitle = QLabel(f"v{ver}" if ver else "")
         subtitle.setObjectName("titleSubLabel")
-        brand_col.addWidget(subtitle)
-        brand_row.addLayout(brand_col, 1)
+        brand_row.addWidget(subtitle, 0, Qt.AlignmentFlag.AlignBaseline)
+        brand_row.addStretch(1)
         layout.addLayout(brand_row)
 
         self.search = SearchWidget(debounce_ms=self.config.search_debounce_ms)
@@ -159,9 +164,11 @@ class MainWindow(QMainWindow):
         self.search.updates_requested.connect(
             lambda: self.check_updates_now(quiet_if_current=False)
         )
+        self.search.theme_toggle_requested.connect(self.toggle_dark_light)
         layout.addWidget(self.search)
 
         self.results = ResultsWidget()
+        self.results.operator_chosen.connect(self.search.insert_operator)
         self.results.open_requested.connect(self._open_result)
         self.results.reveal_requested.connect(self._reveal_result)
         self.results.copy_path_requested.connect(self._copy_path)
@@ -199,12 +206,22 @@ class MainWindow(QMainWindow):
         self.results.selection_changed.connect(self._on_selection_changed)
 
         bottom_bar = QHBoxLayout()
-        bottom_bar.setContentsMargins(0, 4, 0, 0)
+        bottom_bar.setContentsMargins(0, 2, 0, 0)
         bottom_bar.setSpacing(10)
         self.status_label = QLabel("")
         self.status_label.setObjectName("statusLabel")
-        self.status_label.setWordWrap(True)
+        self.status_label.setWordWrap(False)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         bottom_bar.addWidget(self.status_label, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("indexProgress")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setFixedSize(140, 6)
+        bottom_bar.addWidget(self.progress_bar, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_toggle_preview = QPushButton("Quick Look")
         self.btn_toggle_preview.setObjectName("ghostButton")
@@ -214,16 +231,6 @@ class MainWindow(QMainWindow):
         self.btn_toggle_preview.clicked.connect(self.toggle_preview)
         bottom_bar.addWidget(self.btn_toggle_preview, 0)
         layout.addLayout(bottom_bar)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setObjectName("indexProgress")
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFormat("%p%")
-        self.progress_bar.setVisible(False)
-        self.progress_bar.setFixedHeight(8)
-        layout.addWidget(self.progress_bar)
 
         self._setup_shortcuts()
         self.apply_theme()
@@ -264,6 +271,10 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self._reveal_selected)
         QShortcut(QKeySequence("Ctrl+C"), self, activated=self._copy_selected_path)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
+        for seq in ("Ctrl+=", "Ctrl++"):
+            QShortcut(QKeySequence(seq), self, activated=lambda: self.change_font_scale(1))
+        QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.change_font_scale(-1))
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.change_font_scale(0))
 
     def toggle_preview(self) -> None:
         visible = not self.preview_pane.isVisible()
@@ -277,10 +288,40 @@ class MainWindow(QMainWindow):
         self.toggle_preview()
 
     def apply_theme(self) -> None:
+        self.apply_appearance(
+            self.config.theme,
+            getattr(self.config, "accent_color", "blue") or "blue",
+            getattr(self.config, "ui_font_scale", 100) or 100,
+        )
+
+    def apply_appearance(self, theme: str, accent: str, font_scale: int) -> None:
+        """Restyle the whole app (also used for live preview from Settings)."""
         app = QApplication.instance()
-        if app:
-            accent = getattr(self.config, "accent_color", "blue") or "blue"
-            app.setStyleSheet(stylesheet_for_theme(self.config.theme, accent))
+        if not app:
+            return
+        tokens = apply_appearance(app, theme, accent, font_scale)
+        self.search.set_theme_icon(tokens.is_dark)
+        # Row widgets bake highlight colours and size hints — rebuild them.
+        if self._last_query and self.results.result_count():
+            self._run_search(reset=True)
+        overlay = getattr(self, "spotlight_overlay", None)
+        if overlay is not None and hasattr(overlay, "on_appearance_changed"):
+            overlay.on_appearance_changed()
+
+    def toggle_dark_light(self) -> None:
+        self.config.theme = "light" if current_tokens().is_dark else "dark"
+        save_config(self.config)
+        self.apply_theme()
+
+    def change_font_scale(self, delta: int) -> None:
+        cur = getattr(self.config, "ui_font_scale", 100) or 100
+        new = 100 if delta == 0 else step_font_scale(cur, delta)
+        if new == normalize_font_scale(cur):
+            return
+        self.config.ui_font_scale = new
+        save_config(self.config)
+        self.apply_theme()
+        self.status_label.setText(f"Розмір шрифту: {new}%")
 
     def _maybe_first_run(self) -> None:
         if self.config.first_run_completed:
@@ -610,6 +651,7 @@ class MainWindow(QMainWindow):
         dlg.reindex_requested.connect(self.start_reindex)
         dlg.rebuild_requested.connect(lambda: self.start_reindex(rebuild=True))
         dlg.config_changed.connect(self._on_config_changed)
+        dlg.appearance_preview.connect(self.apply_appearance)
         dlg.exec()
 
     def _on_config_changed(self) -> None:
@@ -668,6 +710,7 @@ class MainWindow(QMainWindow):
             if self.config.agent_autostart or _agent_lock_present():
                 line = f"{line}  ·  Фоновий агент"
             self.status_label.setText(line)
+            self.status_label.setToolTip(line)
 
             if info.state == IndexState.RUNNING:
                 self.status_label.setProperty("statusState", "running")

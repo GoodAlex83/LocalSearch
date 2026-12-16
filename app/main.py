@@ -43,7 +43,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
 
     from app.core.config import load_config
@@ -53,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         ensure_single_gui_instance,
     )
     from app.gui.spotlight_overlay import SpotlightOverlay
-    from app.gui.styles import stylesheet_for_theme
+    from app.gui.styles import apply_config_appearance, watch_system_theme
     from app.utils.logging_utils import setup_logging
 
     setup_logging("localsearch.app", logfile="application.log")
@@ -68,10 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("LocalSearch")
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
-    app.setFont(QFont("Segoe UI", 10))
-    app.setStyleSheet(
-        stylesheet_for_theme(config.theme, getattr(config, "accent_color", "blue") or "blue")
-    )
+    apply_config_appearance(app, config)
     from app.utils.app_icon import apply_app_icon
 
     apply_app_icon(app)
@@ -81,8 +77,14 @@ def main(argv: list[str] | None = None) -> int:
     overlay = SpotlightOverlay(window, config)
     use_overlay = bool(getattr(config, "overlay_on_hotkey", True))
 
+    def on_system_theme_changed() -> None:
+        if (window.config.theme or "").lower() == "system":
+            window.apply_theme()
+
+    watch_system_theme(app, on_system_theme_changed)
+
     def on_show_requested() -> None:
-        if use_overlay:
+        if getattr(window.config, "overlay_on_hotkey", True):
             overlay.raise_and_focus()
         else:
             window.raise_and_focus()

@@ -160,8 +160,34 @@ class PreviewPaneWidget(QWidget):
         self._signals.ready.connect(self._on_preview_ready)
         self._signals.failed.connect(self._on_preview_failed)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(0)
+
+        self._empty = QWidget()
+        empty_col = QVBoxLayout(self._empty)
+        empty_col.setSpacing(8)
+        empty_col.addStretch(1)
+        empty_icon = QLabel("◫")
+        empty_icon.setObjectName("previewEmptyIcon")
+        empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_col.addWidget(empty_icon)
+        empty_text = QLabel("Виберіть файл, щоб побачити прев’ю")
+        empty_text.setObjectName("previewEmpty")
+        empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_text.setWordWrap(True)
+        empty_col.addWidget(empty_text)
+        empty_hint = QLabel("Space — показати / сховати Quick Look")
+        empty_hint.setObjectName("hintLabel")
+        empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_col.addWidget(empty_hint)
+        empty_col.addStretch(2)
+        outer.addWidget(self._empty, 1)
+
+        self._detail = QWidget()
+        outer.addWidget(self._detail, 1)
+        layout = QVBoxLayout(self._detail)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
         header_layout = QHBoxLayout()
@@ -190,19 +216,16 @@ class PreviewPaneWidget(QWidget):
 
         self.btn_open = QPushButton("Відкрити")
         self.btn_open.setObjectName("primaryButton")
-        self.btn_open.setFixedHeight(30)
         self.btn_open.clicked.connect(self._on_open)
         btn_row.addWidget(self.btn_open)
 
         self.btn_reveal = QPushButton("Папка")
         self.btn_reveal.setObjectName("ghostButton")
-        self.btn_reveal.setFixedHeight(30)
         self.btn_reveal.clicked.connect(self._on_reveal)
         btn_row.addWidget(self.btn_reveal)
 
         self.btn_copy = QPushButton("Копіювати шлях")
         self.btn_copy.setObjectName("ghostButton")
-        self.btn_copy.setFixedHeight(30)
         self.btn_copy.clicked.connect(self._on_copy)
         btn_row.addWidget(self.btn_copy)
 
@@ -252,6 +275,8 @@ class PreviewPaneWidget(QWidget):
         self.image_preview.clear()
         self.stack.setCurrentWidget(self.text_preview)
         self._current_result = None
+        self._detail.setVisible(False)
+        self._empty.setVisible(True)
 
     def show_result(
         self,
@@ -265,6 +290,8 @@ class PreviewPaneWidget(QWidget):
 
         self._current_result = result
         self._request_id = result.id
+        self._empty.setVisible(False)
+        self._detail.setVisible(True)
         self.icon_label.setPixmap(
             pixmap_for(
                 result.filepath,

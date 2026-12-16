@@ -6,8 +6,10 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -38,10 +41,23 @@ from app.core.index_status import IndexState, format_status_line, read_index_sta
 from app.utils.file_utils import format_size, format_timestamp
 
 
+def _circle_pixmap(color: str, size: int) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(0, 0, size, size)
+    p.end()
+    return pm
+
+
 class SettingsDialog(QDialog):
     rebuild_requested = Signal()
     reindex_requested = Signal()
     config_changed = Signal()
+    appearance_preview = Signal(str, str, int)  # theme, accent, font scale
 
     def __init__(
         self,
@@ -51,7 +67,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Налаштування")
-        self.resize(680, 640)
+        self.resize(780, 700)
         self.config = config
         self.db_path = db_path
 
@@ -72,7 +88,8 @@ class SettingsDialog(QDialog):
         self._tabs = QTabWidget()
         layout.addWidget(self._tabs, 1)
 
-        self._tabs.addTab(self._build_folders_tab(), "Папки для індексації")
+        self._tabs.addTab(self._build_appearance_tab(), "Вигляд")
+        self._tabs.addTab(self._build_folders_tab(), "Папки")
         self._tabs.addTab(self._build_exclusions_tab(), "Виключення")
         self._tabs.addTab(self._build_indexing_tab(), "Індексація")
         self._ntfs_tab_index = self._tabs.addTab(self._build_ntfs_tab(), "NTFS")
@@ -216,33 +233,166 @@ class SettingsDialog(QDialog):
         self.chk_auto = QCheckBox("Автоматична індексація при запуску")
         self.chk_auto.setChecked(self.config.auto_index_on_start)
         form.addRow(self.chk_auto)
+        layout.addStretch(1)
 
-        self.theme_combo = QComboBox()
-        self.theme_combo.addItem("Світла", "light")
-        self.theme_combo.addItem("Темна", "dark")
-        self.theme_combo.addItem("Темно-сіра", "dark_gray")
-        self.theme_combo.addItem("Системна", "system")
-        idx = self.theme_combo.findData(self.config.theme)
-        if idx >= 0:
-            self.theme_combo.setCurrentIndex(idx)
-        form.addRow("Тема:", self.theme_combo)
+        scroll.setWidget(w)
+        outer_layout.addWidget(scroll)
+        return outer
 
-        self.accent_combo = QComboBox()
-        self.accent_combo.addItem("Синій", "blue")
-        self.accent_combo.addItem("Індиго", "indigo")
-        self.accent_combo.addItem("Бірюзовий", "teal")
-        self.accent_combo.addItem("Помаранчевий", "orange")
-        self.accent_combo.addItem("Трояндовий", "rose")
-        accent = getattr(self.config, "accent_color", "blue") or "blue"
-        aidx = self.accent_combo.findData(accent)
-        if aidx >= 0:
-            self.accent_combo.setCurrentIndex(aidx)
-        form.addRow("Акцент:", self.accent_combo)
+    # --- «Вигляд» ------------------------------------------------------------
 
+    def _build_appearance_tab(self) -> QWidget:
+        from app.gui.styles import (
+            ACCENT_LABELS,
+            ACCENT_PRESETS,
+            FONT_SCALE_LABELS,
+            FONT_SCALES,
+            THEME_CHOICES,
+            normalize_font_scale,
+        )
+
+        self._orig_appearance = (
+            self.config.theme or "light",
+            getattr(self.config, "accent_color", "blue") or "blue",
+            normalize_font_scale(getattr(self.config, "ui_font_scale", 100)),
+        )
+        self._theme_value, self._accent_value, self._scale_value = self._orig_appearance
+
+        outer = QWidget()
+        outer_layout = QVBoxLayout(outer)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(4)
+
+        theme_box = QGroupBox("Тема")
+        theme_row = QHBoxLayout(theme_box)
+        theme_row.setSpacing(10)
+        self._theme_group = QButtonGroup(self)
+        self._theme_group.setExclusive(True)
+        self._theme_cards: dict[str, QToolButton] = {}
+        for key, label in THEME_CHOICES:
+            card = QToolButton()
+            card.setText(label)
+            card.setObjectName("themeCard")
+            card.setCheckable(True)
+            card.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            card.clicked.connect(lambda _=False, k=key: self._on_theme_picked(k))
+            self._theme_group.addButton(card)
+            self._theme_cards[key] = card
+            theme_row.addWidget(card)
+        layout.addWidget(theme_box)
+
+        accent_box = QGroupBox("Колір акценту")
+        accent_row = QHBoxLayout(accent_box)
+        accent_row.setSpacing(10)
+        self._accent_group = QButtonGroup(self)
+        self._accent_group.setExclusive(True)
+        self._accent_buttons: dict[str, QToolButton] = {}
+        for key, (color, _hover, _soft, _sel) in ACCENT_PRESETS.items():
+            sw = QToolButton()
+            sw.setObjectName("accentSwatch")
+            sw.setCheckable(True)
+            sw.setFixedSize(36, 36)
+            sw.setIcon(QIcon(_circle_pixmap(color, 22)))
+            sw.setIconSize(QSize(22, 22))
+            sw.setToolTip(ACCENT_LABELS.get(key, key))
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw.clicked.connect(lambda _=False, k=key: self._on_accent_picked(k))
+            self._accent_group.addButton(sw)
+            self._accent_buttons[key] = sw
+            accent_row.addWidget(sw)
+        self.lbl_accent_name = QLabel("")
+        self.lbl_accent_name.setObjectName("hintLabel")
+        accent_row.addSpacing(6)
+        accent_row.addWidget(self.lbl_accent_name)
+        accent_row.addStretch(1)
+        layout.addWidget(accent_box)
+
+        font_box = QGroupBox("Розмір шрифту")
+        font_col = QVBoxLayout(font_box)
+        font_bar = QFrame()
+        font_bar.setObjectName("modeBar")
+        font_bar_layout = QHBoxLayout(font_bar)
+        font_bar_layout.setContentsMargins(3, 3, 3, 3)
+        font_bar_layout.setSpacing(2)
+        self._scale_group = QButtonGroup(self)
+        self._scale_group.setExclusive(True)
+        self._scale_buttons: dict[int, QPushButton] = {}
+        for scale in FONT_SCALES:
+            b = QPushButton(f"{FONT_SCALE_LABELS[scale]} · {scale}%")
+            b.setObjectName("modeButton")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, s=scale: self._on_scale_picked(s))
+            self._scale_group.addButton(b)
+            self._scale_buttons[scale] = b
+            font_bar_layout.addWidget(b)
+        font_row = QHBoxLayout()
+        font_row.addWidget(font_bar)
+        font_row.addStretch(1)
+        font_col.addLayout(font_row)
+        font_hint = QLabel("Швидко в головному вікні: Ctrl+=  збільшити · Ctrl+-  зменшити · Ctrl+0  скинути")
+        font_hint.setObjectName("hintLabel")
+        font_hint.setWordWrap(True)
+        font_col.addWidget(font_hint)
+        layout.addWidget(font_box)
+
+        preview_box = QGroupBox("Попередній перегляд")
+        pv = QVBoxLayout(preview_box)
+        pv.setSpacing(8)
+        sample_field = QLineEdit("звіт ext:pdf")
+        sample_field.setObjectName("searchField")
+        sample_field.setReadOnly(True)
+        pv.addWidget(sample_field)
+        sample_card = QFrame()
+        sample_card.setObjectName("previewCard")
+        sc = QVBoxLayout(sample_card)
+        sc.setContentsMargins(12, 10, 12, 10)
+        sc.setSpacing(2)
+        s_name = QLabel("Квартальний звіт 2026.pdf")
+        s_name.setObjectName("resultName")
+        s_path = QLabel(r"D:\Документи\Бухгалтерія")
+        s_path.setObjectName("resultPathLink")
+        s_meta = QLabel("pdf · 1.2 МБ · сьогодні")
+        s_meta.setObjectName("resultMeta")
+        for lbl in (s_name, s_path, s_meta):
+            sc.addWidget(lbl)
+        pv.addWidget(sample_card)
+        sample_row = QHBoxLayout()
+        s_chk = QCheckBox("Прапорець")
+        s_chk.setChecked(True)
+        sample_row.addWidget(s_chk)
+        s_spin = QSpinBox()
+        s_spin.setValue(42)
+        sample_row.addWidget(s_spin)
+        s_btn = QPushButton("Основна дія")
+        s_btn.setObjectName("primaryButton")
+        sample_row.addWidget(s_btn)
+        sample_row.addStretch(1)
+        pv.addLayout(sample_row)
+        layout.addWidget(preview_box)
+
+        layout.addWidget(self._build_about_box())
+        layout.addStretch(1)
+
+        scroll.setWidget(w)
+        outer_layout.addWidget(scroll)
+        self._sync_appearance_controls()
+        return outer
+
+    def _build_about_box(self) -> QGroupBox:
         from app import __version__ as pkg_version
 
+        box = QGroupBox("Про програму")
+        form = QFormLayout(box)
         ver = getattr(self.config, "version", "") or pkg_version
-        self.lbl_version = QLabel(ver)
+        self.lbl_version = QLabel(f"LocalSearch {ver}")
         form.addRow("Версія:", self.lbl_version)
 
         self.update_source_combo = QComboBox()
@@ -271,9 +421,41 @@ class SettingsDialog(QDialog):
         upd_row.addWidget(btn_dl)
         upd_row.addStretch(1)
         form.addRow("", upd_row)
-        scroll.setWidget(w)
-        outer_layout.addWidget(scroll)
-        return outer
+        return box
+
+    def _sync_appearance_controls(self) -> None:
+        from app.gui.styles import ACCENT_LABELS, theme_swatch_pixmap
+
+        for key, card in self._theme_cards.items():
+            card.setIcon(QIcon(theme_swatch_pixmap(key, self._accent_value)))
+            card.setIconSize(QSize(88, 54))
+            card.setChecked(key == self._theme_value)
+        for key, btn in self._accent_buttons.items():
+            btn.setChecked(key == self._accent_value)
+        self.lbl_accent_name.setText(ACCENT_LABELS.get(self._accent_value, ""))
+        for scale, btn in self._scale_buttons.items():
+            btn.setChecked(scale == self._scale_value)
+
+    def _preview_appearance(self) -> None:
+        self._sync_appearance_controls()
+        self.appearance_preview.emit(self._theme_value, self._accent_value, self._scale_value)
+
+    def _on_theme_picked(self, key: str) -> None:
+        self._theme_value = key
+        self._preview_appearance()
+
+    def _on_accent_picked(self, key: str) -> None:
+        self._accent_value = key
+        self._preview_appearance()
+
+    def _on_scale_picked(self, scale: int) -> None:
+        self._scale_value = scale
+        self._preview_appearance()
+
+    def reject(self) -> None:
+        if (self._theme_value, self._accent_value, self._scale_value) != self._orig_appearance:
+            self.appearance_preview.emit(*self._orig_appearance)
+        super().reject()
 
     def _check_updates(self) -> None:
         parent = self.parent()
@@ -332,9 +514,6 @@ class SettingsDialog(QDialog):
         """Dedicated tab so NTFS controls cannot be scrolled/squeezed away."""
         w = QWidget()
         layout = QVBoxLayout(w)
-        title = QLabel("Швидкий індекс NTFS (MFT / USN)")
-        title.setStyleSheet("font-size: 14px; font-weight: 700;")
-        layout.addWidget(title)
         intro = QLabel(
             "Окрема вкладка: увімкнення швидкого індексу за іменами файлів через NTFS."
         )
@@ -932,8 +1111,9 @@ class SettingsDialog(QDialog):
         self.config.search_debounce_ms = self.spin_debounce.value()
         self.config.search_min_chars = self.spin_min_chars.value()
         self.config.auto_index_on_start = self.chk_auto.isChecked()
-        self.config.theme = self.theme_combo.currentData() or "light"
-        self.config.accent_color = self.accent_combo.currentData() or "blue"
+        self.config.theme = self._theme_value
+        self.config.accent_color = self._accent_value
+        self.config.ui_font_scale = self._scale_value
         if hasattr(self, "update_source_combo"):
             self.config.update_source = self.update_source_combo.currentData() or "github"
         if hasattr(self, "edit_github_repo"):

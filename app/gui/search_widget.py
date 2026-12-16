@@ -25,6 +25,7 @@ class SearchWidget(QWidget):
     settings_requested = Signal()
     reindex_requested = Signal()
     updates_requested = Signal()
+    theme_toggle_requested = Signal()
 
     def __init__(self, debounce_ms: int = 150, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -58,13 +59,8 @@ class SearchWidget(QWidget):
         attach_operator_completer(self.search_field)
         hero_layout.addWidget(self.search_field)
 
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(6, 0, 2, 0)
         self.result_count = QLabel("")
         self.result_count.setObjectName("resultCountLabel")
-        meta_row.addWidget(self.result_count)
-        meta_row.addStretch(1)
-        hero_layout.addLayout(meta_row)
 
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -96,6 +92,7 @@ class SearchWidget(QWidget):
         self.type_combo.addItem("Інші", "other")
         self.type_combo.currentIndexChanged.connect(lambda _: self._emit_query())
         row.addWidget(self.type_combo)
+        row.addWidget(self.result_count)
 
         row.addStretch(1)
 
@@ -104,14 +101,21 @@ class SearchWidget(QWidget):
         self.btn_reindex.clicked.connect(self.reindex_requested.emit)
         row.addWidget(self.btn_reindex)
 
-        self.btn_updates = QPushButton("Перевірити оновлення")
+        self.btn_updates = QPushButton("Оновлення")
         self.btn_updates.setObjectName("ghostButton")
         self.btn_updates.setToolTip("Перевірити наявність нової версії на сервері")
         self.btn_updates.clicked.connect(self.updates_requested.emit)
         row.addWidget(self.btn_updates)
 
+        self.btn_theme = QPushButton()
+        self.btn_theme.setObjectName("iconButton")
+        self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_theme.clicked.connect(self.theme_toggle_requested.emit)
+        row.addWidget(self.btn_theme)
+
         self.btn_settings = QPushButton("Налаштування")
         self.btn_settings.setObjectName("ghostButton")
+        self.btn_settings.setToolTip("Налаштування (Ctrl+,)")
         self.btn_settings.clicked.connect(self.settings_requested.emit)
         row.addWidget(self.btn_settings)
 
@@ -156,6 +160,25 @@ class SearchWidget(QWidget):
 
     def clear_search(self) -> None:
         self.search_field.clear()
+
+    def set_theme_icon(self, dark: bool) -> None:
+        from PySide6.QtCore import QSize
+
+        from app.gui.styles import fs, theme_icon
+
+        self.btn_theme.setIcon(theme_icon("sun" if dark else "moon"))
+        side = fs(18)
+        self.btn_theme.setIconSize(QSize(side, side))
+        self.btn_theme.setToolTip("Світла тема" if dark else "Темна тема")
+
+    def insert_operator(self, token: str) -> None:
+        """Append a search operator (e.g. ``ext:``) and keep typing after it."""
+        text = self.search_field.text()
+        if text and not text.endswith(" "):
+            text += " "
+        self.search_field.setText(text + token)
+        self.search_field.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.search_field.end(False)
 
     def set_debounce(self, ms: int) -> None:
         self._debounce.setInterval(ms)

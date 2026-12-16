@@ -108,6 +108,10 @@ class AgentApp:
         self.app.setQuitOnLastWindowClosed(False)
         self.app.setApplicationName("LocalSearchAgent")
         apply_app_icon(self.app)
+        self._apply_appearance()
+        from app.gui.styles import watch_system_theme
+
+        watch_system_theme(self.app, self._apply_appearance)
 
         if not QSystemTrayIcon.isSystemTrayAvailable():
             QMessageBox.critical(None, "LocalSearch", "System tray is not available.")
@@ -568,8 +572,19 @@ class AgentApp:
         save_config(self.config)
         self._start_watcher()
 
+    def _apply_appearance(self) -> None:
+        """Tray menu and update dialogs follow the GUI theme."""
+        try:
+            from app.gui.styles import apply_config_appearance
+
+            self.app.setStyle("Fusion")
+            apply_config_appearance(self.app, self.config)
+        except Exception:
+            logger.debug("Agent theme apply failed", exc_info=True)
+
     def reload_config(self) -> None:
         self.config = load_config()
+        self._apply_appearance()
         self._register_hotkey()
         interval_ms = max(5, int(self.config.agent_scan_interval_minutes)) * 60 * 1000
         self._scan_timer.setInterval(interval_ms)

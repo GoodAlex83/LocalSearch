@@ -21,13 +21,14 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from app.core.models import SearchResult
-from app.gui.styles import highlight_style
-from app.utils.file_icons import file_icon, pixmap_for
+from app.gui.styles import fs, highlight_style
+from app.utils.file_icons import pixmap_for
 from app.utils.file_utils import format_size, format_timestamp
 
 
@@ -55,6 +56,23 @@ def highlight_html(text: str, terms: list[str] | None = None) -> str:
         escaped,
         flags=re.IGNORECASE,
     )
+
+
+# (chip label, text inserted into the search field, tooltip)
+EMPTY_STATE_CHIPS: tuple[tuple[tuple[str, str, str], ...], ...] = (
+    (
+        ('"фраза"', '"', "Точний збіг фрази"),
+        ("-слово", "-", "Виключити слово"),
+        ("ext:pdf", "ext:pdf ", "За розширенням"),
+        ("type:document", "type:document ", "За типом: document, image, pdf…"),
+    ),
+    (
+        ("path:", "path:", "Шлях містить текст"),
+        ("size:>5mb", "size:>5mb ", "За розміром: >5mb, 1mb..10mb"),
+        ("dm:7d", "dm:7d ", "Змінені за останні 7 днів"),
+        ("date:today", "date:today ", "Змінені сьогодні"),
+    ),
+)
 
 
 def _passthrough(widget: QWidget) -> None:
@@ -114,7 +132,7 @@ class ResultItemWidget(QWidget):
             snip.setObjectName("resultSnippet")
             snip.setTextFormat(Qt.TextFormat.RichText)
             snip.setWordWrap(True)
-            snip.setMaximumHeight(40)
+            snip.setMaximumHeight(fs(40))
             _passthrough(snip)
             text_col.addWidget(snip)
 
@@ -126,12 +144,17 @@ class ResultItemWidget(QWidget):
         _passthrough(meta)
         text_col.addWidget(meta)
 
+        # Long names/paths must not widen the row past the list viewport.
+        for i in range(text_col.count()):
+            label = text_col.itemAt(i).widget()
+            if label is not None:
+                label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addLayout(text_col, 1)
 
         btn_folder = QPushButton("Папка")
         btn_folder.setObjectName("ghostButton")
         btn_folder.setToolTip("Відкрити розташування в Провіднику (Ctrl+Enter)")
-        btn_folder.setFixedHeight(28)
+        btn_folder.setFixedHeight(fs(28))
         btn_folder.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_folder.clicked.connect(lambda: self.reveal_clicked.emit(self.result))
         layout.addWidget(btn_folder, 0, Qt.AlignmentFlag.AlignTop)
@@ -223,6 +246,7 @@ class ResultsWidget(QWidget):
     copy_name_requested = Signal(object)
     selection_changed = Signal(object)
     load_more_requested = Signal()
+    operator_chosen = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -230,18 +254,8 @@ class ResultsWidget(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        self.empty_hint = QLabel(
-            "Почніть вводити запит (мін. 3 символи).\n\n"
-            "Підказки:\n"
-            '  "точна фраза"   ·  -виключити\n'
-            "  ext:pdf   ·  type:document   ·  path:бухгалтерія\n"
-            "  size:>5mb   ·  size:1mb..10mb   ·  dm:7d / date:today\n\n"
-            "↑↓ вибір · Enter відкрити · Space Quick Look · Ctrl+Enter папка"
-        )
-        self.empty_hint.setObjectName("emptyHintLabel")
-        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_hint.setWordWrap(True)
-        layout.addWidget(self.empty_hint)
+        self.empty_hint = self._build_empty_state()
+        layout.addWidget(self.empty_hint, 1)
 
         self.list = DraggableResultsList()
         self.list.setObjectName("resultsList")
@@ -249,6 +263,7 @@ class ResultsWidget(QWidget):
         self.list.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.list.setUniformItemSizes(False)
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.itemDoubleClicked.connect(self._on_double)
         self.list.currentItemChanged.connect(self._on_item_changed)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -264,6 +279,47 @@ class ResultsWidget(QWidget):
 
         self._results: list[SearchResult] = []
         self._highlight_terms: list[str] = []
+
+    def _build_empty_state(self) -> QWidget:
+        box = QWidget()
+        col = QVBoxLayout(box)
+        col.setContentsMargins(24, 24, 24, 24)
+        col.setSpacing(10)
+        col.addStretch(1)
+
+        title = QLabel("Почніть вводити запит")
+        title.setObjectName("emptyTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        col.addWidget(title)
+
+        sub = QLabel("Шукає в назвах і вмісті документів. Уточнюйте операторами:")
+        sub.setObjectName("emptySubLabel")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setWordWrap(True)
+        col.addWidget(sub)
+
+        for row_tokens in EMPTY_STATE_CHIPS:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addStretch(1)
+            for label, insert, tip in row_tokens:
+                chip = QPushButton(label)
+                chip.setObjectName("chipButton")
+                chip.setToolTip(tip)
+                chip.setCursor(Qt.CursorShape.PointingHandCursor)
+                chip.clicked.connect(lambda _=False, t=insert: self.operator_chosen.emit(t))
+                row.addWidget(chip)
+            row.addStretch(1)
+            col.addLayout(row)
+
+        keys = QLabel("↑↓ вибір  ·  Enter відкрити  ·  Space Quick Look  ·  Ctrl+Enter папка")
+        keys.setObjectName("emptySubLabel")
+        keys.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        keys.setWordWrap(True)
+        col.addSpacing(6)
+        col.addWidget(keys)
+        col.addStretch(2)
+        return box
 
     def set_highlight_terms(self, terms: list[str]) -> None:
         self._highlight_terms = list(terms)
@@ -335,13 +391,6 @@ class ResultsWidget(QWidget):
         widget.reveal_clicked.connect(self.reveal_requested.emit)
         item.setSizeHint(widget.sizeHint())
         item.setData(Qt.ItemDataRole.UserRole, result)
-        item.setIcon(
-            file_icon(
-                result.filepath,
-                extension=result.extension,
-                document_type=result.document_type,
-            )
-        )
         self.list.addItem(item)
         self.list.setItemWidget(item, widget)
 

@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Qt, QRunnable, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -27,6 +28,7 @@ from app.core.models import SearchMode, SearchResult
 from app.core.search_engine import SearchEngine, SearchPage, query_highlight_terms
 from app.gui.operator_completer import attach_operator_completer
 from app.gui.results_widget import ResultItemWidget
+from app.gui.styles import fs
 from app.utils.windows_utils import open_file, reveal_in_explorer
 
 if TYPE_CHECKING:
@@ -34,6 +36,9 @@ if TYPE_CHECKING:
     from app.gui.main_window import MainWindow
 
 logger = logging.getLogger(__name__)
+
+_SHADOW = 22  # transparent margin around the card for the drop shadow
+_MAX_VISIBLE_ROWS = 6
 
 
 class _OverlaySignals(QObject):
@@ -120,29 +125,35 @@ class SpotlightOverlay(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setWindowFlags(flags)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setFixedWidth(640)
-        self.setMinimumHeight(72)
-        self.setMaximumHeight(480)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(fs(640) + 2 * _SHADOW)
+        main_window.spotlight_overlay = self
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(_SHADOW, _SHADOW - 6, _SHADOW, _SHADOW + 6)
         root.setSpacing(0)
 
         card = QFrame()
         card.setObjectName("spotlightCard")
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(36)
+        shadow.setOffset(0, 8)
+        shadow.setColor(QColor(0, 0, 0, 90))
+        card.setGraphicsEffect(shadow)
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(14, 12, 14, 12)
         card_layout.setSpacing(8)
+        self._card_layout = card_layout
 
         top = QHBoxLayout()
+        self._top_row = top
         self.search_field = QLineEdit()
         self.search_field.setObjectName("searchField")
         self.search_field.setPlaceholderText(
             'Пошук…  ext:pdf  type:document  size:1mb..10mb  dm:7d'
         )
         self.search_field.setClearButtonEnabled(True)
-        self.search_field.setMinimumHeight(44)
+        self.search_field.setMinimumHeight(fs(44))
         self.search_field.textChanged.connect(self._on_text)
         self.search_field.returnPressed.connect(self._open_selected)
         attach_operator_completer(self.search_field)
@@ -155,10 +166,16 @@ class SpotlightOverlay(QWidget):
         card_layout.addLayout(top)
 
         mode_row = QHBoxLayout()
+        self._mode_row = mode_row
         self._mode = SearchMode.EVERYWHERE
         self.btn_everywhere = QPushButton("Усюди")
         self.btn_name = QPushButton("Назва")
         self.btn_content = QPushButton("Вміст")
+        mode_bar = QFrame()
+        mode_bar.setObjectName("modeBar")
+        mode_bar_layout = QHBoxLayout(mode_bar)
+        mode_bar_layout.setContentsMargins(3, 3, 3, 3)
+        mode_bar_layout.setSpacing(2)
         for btn, mode in (
             (self.btn_everywhere, SearchMode.EVERYWHERE),
             (self.btn_name, SearchMode.FILENAME),
@@ -167,7 +184,8 @@ class SpotlightOverlay(QWidget):
             btn.setObjectName("modeButton")
             btn.setCheckable(True)
             btn.clicked.connect(lambda _=False, m=mode: self._set_mode(m))
-            mode_row.addWidget(btn)
+            mode_bar_layout.addWidget(btn)
+        mode_row.addWidget(mode_bar)
         self.btn_everywhere.setChecked(True)
         mode_row.addStretch(1)
         self.hint = QLabel("Esc — сховати · Enter — відкрити · ↑↓ — вибір")
@@ -205,17 +223,47 @@ class SpotlightOverlay(QWidget):
     def _on_text(self, _text: str) -> None:
         self._debounce.start()
 
+    def _fit_height(self) -> None:
+        root = self.layout().contentsMargins()
+        card = self._card_layout.contentsMargins()
+        self._top_row.invalidate()
+        self._mode_row.invalidate()
+        h = (
+            root.top()
+            + root.bottom()
+            + card.top()
+            + card.bottom()
+            + self._top_row.sizeHint().height()
+            + self._card_layout.spacing()
+            + self._mode_row.sizeHint().height()
+            + 4
+        )
+        if self.list.isVisible() and self.list.count():
+            rows = sum(
+                self.list.item(i).sizeHint().height() + 4
+                for i in range(min(_MAX_VISIBLE_ROWS, self.list.count()))
+            )
+            h += self._card_layout.spacing() + rows + 16
+        self.setFixedHeight(h)
+
     def _center_on_screen(self) -> None:
         screen = QApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
-        self.adjustSize()
-        w, h = self.width(), min(self.sizeHint().height(), 480)
-        self.setFixedHeight(max(120, h) if self.list.isVisible() else 120)
+        self._fit_height()
+        self.setFixedHeight(min(self.height(), int(geo.height() * 0.7)))
         x = geo.x() + (geo.width() - self.width()) // 2
         y = geo.y() + max(40, geo.height() // 5)
         self.move(x, y)
+
+    def on_appearance_changed(self) -> None:
+        self.setFixedWidth(fs(640) + 2 * _SHADOW)
+        self.search_field.setMinimumHeight(fs(44))
+        if self.isVisible() and self.list.count():
+            self._run_search()
+        else:
+            self._center_on_screen()
 
     def raise_and_focus(self) -> None:
         self._center_on_screen()
@@ -262,7 +310,6 @@ class SpotlightOverlay(QWidget):
         if len(text) < min_chars:
             self.list.clear()
             self.list.setVisible(False)
-            self.setFixedHeight(120)
             self._center_on_screen()
             return
 
@@ -311,9 +358,6 @@ class SpotlightOverlay(QWidget):
         self.list.setVisible(visible)
         if visible:
             self.list.setCurrentRow(0)
-            self.setFixedHeight(min(480, 120 + min(8, self.list.count()) * 56))
-        else:
-            self.setFixedHeight(120)
         self._center_on_screen()
 
     def _on_partial(self, page: object, query_id: int) -> None:
