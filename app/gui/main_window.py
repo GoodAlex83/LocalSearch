@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, Signal
@@ -530,11 +531,33 @@ class MainWindow(QMainWindow):
             self.search.focus_search()
 
     def raise_and_focus(self) -> None:
-        """Show window (from second instance or agent hotkey)."""
+        """Show window (from second instance, tray, or hotkey)."""
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.showNormal()
         self.show()
         self.raise_()
         self.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                hwnd = int(self.winId())
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                SW_RESTORE = 9
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                fg = user32.GetForegroundWindow()
+                fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+                cur_tid = kernel32.GetCurrentThreadId()
+                attached = False
+                if fg_tid and fg_tid != cur_tid:
+                    attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+                if attached:
+                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                logger.debug("Win32 force-foreground failed", exc_info=True)
         self.search.focus_search()
 
     def open_settings(self) -> None:

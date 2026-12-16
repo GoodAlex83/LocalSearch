@@ -238,9 +238,24 @@ class AgentApp:
     def show_search(self) -> None:
         logger.info("Show search requested")
         try:
+            from app.gui.single_instance import (
+                allow_set_foreground,
+                try_notify_existing_instance,
+            )
+
+            allow_set_foreground()
+            # Prefer waking the already-running (often hidden) GUI — no second process.
+            if try_notify_existing_instance():
+                return
             start_gui_process(show=True)
         except OSError:
             logger.exception("Failed to start GUI")
+        except Exception:
+            logger.exception("Show search failed; falling back to start GUI")
+            try:
+                start_gui_process(show=True)
+            except OSError:
+                logger.exception("Failed to start GUI")
 
     def request_scan(self, *, force: bool = False) -> None:
         if not self.act_auto.isChecked() and not force:

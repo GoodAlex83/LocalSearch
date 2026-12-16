@@ -19,9 +19,7 @@ SHOW_COMMAND = b"SHOW\n"
 # Keep mutex handle alive for process lifetime (prevent GC release).
 _mutex_handle: Any = None
 
-ERROR_ALREADY_EXISTS = 183
 WAIT_OBJECT_0 = 0
-WAIT_TIMEOUT = 258
 
 
 def acquire_gui_mutex() -> bool:
@@ -51,6 +49,17 @@ def acquire_gui_mutex() -> bool:
     return False
 
 
+def allow_set_foreground() -> None:
+    """Allow another process to take focus (call from tray/hotkey owner)."""
+    if sys.platform != "win32":
+        return
+    try:
+        # ASFW_ANY = -1
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
+    except Exception:
+        logger.debug("AllowSetForegroundWindow failed", exc_info=True)
+
+
 class SingleInstanceServer(QObject):
     """Listen for secondary instances asking to raise the main window."""
 
@@ -76,10 +85,16 @@ class SingleInstanceServer(QObject):
                 continue
             sock.readyRead.connect(lambda s=sock: self._read(s))
             sock.disconnected.connect(sock.deleteLater)
+            # Data often arrives before readyRead is connected — read now too.
+            if sock.bytesAvailable() > 0:
+                self._read(sock)
 
     def _read(self, sock: QLocalSocket) -> None:
         data = bytes(sock.readAll())
+        if not data:
+            return
         if SHOW_COMMAND.strip() in data or b"SHOW" in data:
+            logger.info("SHOW requested via single-instance socket")
             self.show_requested.emit()
         sock.disconnectFromServer()
 
@@ -89,15 +104,24 @@ def try_notify_existing_instance() -> bool:
     If another GUI instance is running, send SHOW and return True.
     Return False if we should become the primary instance.
     """
+    allow_set_foreground()
     sock = QLocalSocket()
     sock.connectToServer(APP_SERVER_NAME)
-    if not sock.waitForConnected(500):
+    if not sock.waitForConnected(2000):
         return False
-    sock.write(SHOW_COMMAND)
+    n = sock.write(SHOW_COMMAND)
     sock.flush()
-    sock.waitForBytesWritten(500)
+    if not sock.waitForBytesWritten(2000):
+        logger.warning("SHOW write timed out")
     sock.disconnectFromServer()
-    return True
+    if sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+        sock.waitForDisconnected(1000)
+    # n can be -1 on error; treat successful connect+write attempt as notified
+    # only when bytes were accepted.
+    ok = n is not None and int(n) > 0
+    if ok:
+        logger.info("Notified existing GUI instance to show")
+    return ok
 
 
 def ensure_single_gui_instance() -> bool:
