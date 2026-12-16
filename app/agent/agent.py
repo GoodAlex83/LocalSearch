@@ -100,6 +100,9 @@ class AgentApp:
         self._watcher: DebouncedRootWatcher | None = None
         self._usn_timer: QTimer | None = None
         self._usn_active = False
+        self._update_check_busy = False
+        self._pending_update_manifest: dict | None = None
+        self._update_timer: QTimer | None = None
 
         self.app = QApplication(sys.argv)
         self.app.setQuitOnLastWindowClosed(False)
@@ -117,6 +120,8 @@ class AgentApp:
         act_show.triggered.connect(self.show_search)
         act_scan = QAction("Оновити індекс зараз", menu)
         act_scan.triggered.connect(lambda: self.request_scan(force=True))
+        act_updates = QAction("Перевірити оновлення…", menu)
+        act_updates.triggered.connect(lambda: self.check_updates_now(silent=False))
         self.act_auto = QAction("Автоіндексація", menu)
         self.act_auto.setCheckable(True)
         self.act_auto.setChecked(True)
@@ -130,6 +135,7 @@ class AgentApp:
         act_quit.triggered.connect(self.shutdown)
         menu.addAction(act_show)
         menu.addAction(act_scan)
+        menu.addAction(act_updates)
         menu.addSeparator()
         menu.addAction(self.act_auto)
         menu.addAction(self.act_watch)
@@ -138,6 +144,7 @@ class AgentApp:
         menu.addAction(act_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_update_balloon_clicked)
         self.tray.show()
 
         self._register_hotkey()
@@ -151,8 +158,11 @@ class AgentApp:
 
         self._start_watcher()
         self._start_usn_poller()
+        self._start_update_timer()
         # Soft delayed first scan after startup (avoid boot storm)
         QTimer.singleShot(15_000, lambda: self.request_scan(force=False))
+        # App update check shortly after start (if due)
+        QTimer.singleShot(45_000, lambda: self._maybe_daily_update_check())
 
         active = self._hotkey.active_spec or self.config.agent_hotkey
         self.tray.showMessage(
@@ -259,6 +269,141 @@ class AgentApp:
                 start_gui_process(show=True)
             except OSError:
                 logger.exception("Failed to start GUI")
+
+    def _start_update_timer(self) -> None:
+        hours = max(1, int(getattr(self.config, "agent_update_check_hours", 24) or 24))
+        if self._update_timer is None:
+            self._update_timer = QTimer()
+            self._update_timer.timeout.connect(self._maybe_daily_update_check)
+        self._update_timer.setInterval(hours * 60 * 60 * 1000)
+        self._update_timer.start()
+
+    def _update_check_due(self) -> bool:
+        hours = max(1, int(getattr(self.config, "agent_update_check_hours", 24) or 24))
+        last = float(getattr(self.config, "last_app_update_check_ts", 0) or 0)
+        if last <= 0:
+            return True
+        return (time.time() - last) >= hours * 3600
+
+    def _mark_update_checked(self) -> None:
+        self.config = load_config()
+        self.config.last_app_update_check_ts = time.time()
+        try:
+            save_config(self.config)
+        except OSError:
+            logger.debug("Could not persist last_app_update_check_ts", exc_info=True)
+
+    def _maybe_daily_update_check(self) -> None:
+        if not self._update_check_due():
+            logger.debug("App update check not due yet")
+            return
+        self.check_updates_now(silent=True)
+
+    def check_updates_now(self, *, silent: bool = False) -> None:
+        from app.update.gui_updates import (
+            UpdateCheckSignals,
+            check_updates_async,
+            prompt_and_apply_update,
+            should_check_updates,
+        )
+
+        self.config = load_config()
+        ver = self._app_version()
+        if ver:
+            self.config.version = ver
+        if not should_check_updates(self.config):
+            if not silent:
+                QMessageBox.information(
+                    None,
+                    "Оновлення",
+                    "Канал оновлень не налаштовано.",
+                )
+            return
+        if self._update_check_busy:
+            return
+        self._update_check_busy = True
+        signals = UpdateCheckSignals(self.app)
+
+        def on_found(manifest: dict) -> None:
+            self._update_check_busy = False
+            self._mark_update_checked()
+            version = str(manifest.get("version") or "").strip()
+            dismissed = str(
+                getattr(self.config, "dismissed_update_version", "") or ""
+            ).strip()
+            if silent and version and version == dismissed:
+                logger.info("Update %s already dismissed — skip balloon", version)
+                return
+            self._pending_update_manifest = manifest
+            if silent:
+                self.tray.showMessage(
+                    "LocalSearch — є оновлення",
+                    f"Доступна версія {version} (зараз {self._app_version() or '?'}).\n"
+                    "Натисніть це повідомлення, щоб встановити.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    12_000,
+                )
+                return
+            self._prompt_install_update(manifest)
+
+        def on_none() -> None:
+            self._update_check_busy = False
+            self._mark_update_checked()
+            self._pending_update_manifest = None
+            if not silent:
+                QMessageBox.information(
+                    None,
+                    "Оновлення",
+                    f"Встановлена актуальна версія ({self._app_version() or '?'}).",
+                )
+
+        def on_error(msg: str) -> None:
+            self._update_check_busy = False
+            logger.warning("Agent update check failed: %s", msg)
+            if not silent:
+                QMessageBox.warning(None, "Оновлення", f"Перевірка не вдалася:\n{msg}")
+
+        signals.found.connect(on_found)
+        signals.none.connect(on_none)
+        signals.error.connect(on_error)
+        check_updates_async(self.config, signals)
+
+    def _prompt_install_update(self, manifest: dict) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QWidget
+
+        from app.update.gui_updates import prompt_and_apply_update
+
+        version = str(manifest.get("version") or "").strip()
+        parent = QApplication.activeWindow()
+        if parent is None:
+            parent = QWidget()
+            parent.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        accepted = prompt_and_apply_update(
+            parent,
+            self.config,
+            manifest,
+            also_start_agent=True,
+        )
+        if not accepted and version:
+            self.config.dismissed_update_version = version
+            try:
+                save_config(self.config)
+            except OSError:
+                pass
+        elif accepted:
+            self.config.dismissed_update_version = ""
+            try:
+                save_config(self.config)
+            except OSError:
+                pass
+            self._pending_update_manifest = None
+
+    def _on_update_balloon_clicked(self) -> None:
+        manifest = self._pending_update_manifest
+        if not manifest:
+            return
+        self._prompt_install_update(manifest)
 
     def request_scan(self, *, force: bool = False) -> None:
         if not self.act_auto.isChecked() and not force:
@@ -431,6 +576,7 @@ class AgentApp:
         self.act_watch.setChecked(self.config.agent_watcher_enabled)
         self._start_watcher()
         self._start_usn_poller()
+        self._start_update_timer()
 
     def restart(self) -> None:
         """Quit this agent process and start a fresh one."""

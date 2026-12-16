@@ -151,6 +151,12 @@ class AppConfig:
     installer_download_url: str = ""
     # Periodic silent update check while GUI is running (hours; min 1)
     update_check_interval_hours: int = 6
+    # Tray agent: check for app updates at most this often (hours; default once/day)
+    agent_update_check_hours: int = 24
+    # Unix timestamp of last agent/app update check (persist across restarts)
+    last_app_update_check_ts: float = 0.0
+    # Last version the user dismissed from a tray update balloon (session+persist)
+    dismissed_update_version: str = ""
 
     def resolved_database_path(self) -> Path:
         if self.database_path:
