@@ -6,8 +6,7 @@
 
 | Що | Посилання |
 |---|---|
-| Інсталятор (GitHub) | [LocalSearch_Installer.exe](https://github.com/GoodAlex83/LocalSearch/releases/latest/download/LocalSearch_Installer.exe) |
-| Інсталятор (CDN / R2) | [LocalSearch_Installer.exe](https://pub-220a0e66afa04cf2967c9e64be00f07c.r2.dev/LocalSearch_Installer.exe) |
+| Інсталятор | [LocalSearch_Installer.exe](https://github.com/GoodAlex83/LocalSearch/releases/latest/download/LocalSearch_Installer.exe) |
 | Сторінка релізу | [Releases](https://github.com/GoodAlex83/LocalSearch/releases/latest) |
 | Сторінка завантаження | [fin-zvit.kyiv.ua/tools/localsearch](https://fin-zvit.kyiv.ua/tools/localsearch) |
 
