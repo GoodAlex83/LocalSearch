@@ -26,7 +26,7 @@ from app.core.models import (
     document_type_for_extension,
 )
 from app.indexer.parsers import extract_text, get_parser
-from app.indexer.scanner import ScannedFile, iter_files
+from app.indexer.scanner import ScannedFile, WalkState, iter_files
 from app.utils.file_utils import (
     get_file_mtime_size,
     is_path_accessible,
@@ -35,6 +35,12 @@ from app.utils.file_utils import (
     should_exclude_file,
 )
 from app.utils.logging_utils import setup_logging
+from app.utils.perf_metrics import (
+    begin_indexer_perf,
+    end_indexer_perf,
+    get_active_perf,
+)
+from app.utils.windows_utils import set_process_below_normal_priority
 
 logger = logging.getLogger("localsearch.indexer")
 
@@ -152,11 +158,14 @@ def _same_path(left: str, right: str) -> bool:
 
 
 def _path_under_root(path: str, root: str) -> bool:
+    """True when path is root itself or a child. Drive roots like D:\\ must match."""
     path_n = os.path.normcase(os.path.normpath(path))
     root_n = os.path.normcase(os.path.normpath(root))
     if path_n == root_n:
         return True
-    return path_n.startswith(root_n + os.sep)
+    # "D:\\" already ends with a separator; do not append a second one.
+    prefix = root_n.rstrip("\\/") + os.sep
+    return path_n.startswith(prefix)
 
 
 def is_indexer_running() -> bool:
@@ -191,6 +200,13 @@ class Indexer:
             root_id,
             self.db_path,
         )
+        begin_indexer_perf(
+            "rebuild" if rebuild else "full_scan",
+            rebuild=rebuild,
+            root_id=root_id,
+            workers=self.config.resolved_worker_threads(),
+            db=str(self.db_path),
+        )
 
         with db.db_connection(self.db_path) as conn:
             db.set_meta(conn, "indexer_status", "running")
@@ -208,14 +224,20 @@ class Indexer:
             conn.commit()
 
             if rebuild:
-                logger.info("Rebuild requested — clearing file index")
-                db.clear_all_files(conn)
-                # Reset per-root counters
-                for root in db.list_scan_roots(conn):
-                    if root.id is not None:
-                        db.update_scan_root_stats(
-                            conn, root.id, file_count=0, error_count=0, last_scan_id=None
-                        )
+                if root_id is not None:
+                    logger.info("Rebuild requested for root_id=%s — clearing that root only", root_id)
+                    db.clear_files_for_root(conn, root_id)
+                    db.update_scan_root_stats(
+                        conn, root_id, file_count=0, error_count=0, last_scan_id=None
+                    )
+                else:
+                    logger.info("Rebuild requested — clearing file index")
+                    db.clear_all_files(conn)
+                    for root in db.list_scan_roots(conn):
+                        if root.id is not None:
+                            db.update_scan_root_stats(
+                                conn, root.id, file_count=0, error_count=0, last_scan_id=None
+                            )
 
             roots = db.list_scan_roots(conn, enabled_only=True)
             if root_id is not None:
@@ -226,6 +248,16 @@ class Indexer:
                 db.set_meta(conn, "indexer_status", "idle")
                 db.set_meta(conn, "indexer_current_root", "")
                 conn.commit()
+                end_indexer_perf(
+                    {
+                        "files_scanned": 0,
+                        "new": 0,
+                        "updated": 0,
+                        "unchanged": 0,
+                        "deleted": 0,
+                        "parse_errors": 0,
+                    }
+                )
                 return total
 
             skip_paths = self._paths_to_skip()
@@ -283,6 +315,7 @@ class Indexer:
                     )
 
                 db.set_meta(conn, "last_successful_scan", str(int(time.time())))
+                db.set_meta(conn, "needs_reconcile", "")
                 db.set_meta(conn, "indexer_status", "idle")
                 db.set_meta(conn, "indexer_pid", "")
                 db.set_meta(conn, "indexer_current_root", "")
@@ -306,6 +339,17 @@ class Indexer:
                 db.set_meta(conn, "indexer_pid", "")
                 conn.commit()
                 raise
+            finally:
+                end_indexer_perf(
+                    {
+                        "files_scanned": total.files_scanned,
+                        "new": total.new,
+                        "updated": total.updated,
+                        "unchanged": total.unchanged,
+                        "deleted": total.deleted,
+                        "parse_errors": total.parse_errors,
+                    }
+                )
         elapsed = time.time() - started
         logger.info(
             "Indexer finished in %.1fs: scanned=%d new=%d updated=%d unchanged=%d "
@@ -368,6 +412,21 @@ class Indexer:
         db.set_meta(conn, "indexer_rate", rate_s)
         db.set_meta(conn, "indexer_elapsed_seconds", str(int(elapsed)) if elapsed else "0")
         conn.commit()
+        perf = get_active_perf()
+        if perf is not None:
+            perf.maybe_sample(
+                stats={
+                    "files_scanned": scanned,
+                    "new": new,
+                    "updated": updated,
+                    "unchanged": total.unchanged
+                    + (root_stats.unchanged if root_stats else 0),
+                    "deleted": total.deleted
+                    + (root_stats.deleted if root_stats else 0),
+                    "parse_errors": total.parse_errors
+                    + (root_stats.parse_errors if root_stats else 0),
+                }
+            )
 
     def _paths_to_skip(self) -> set[str]:
         paths = {
@@ -375,10 +434,22 @@ class Indexer:
             normalize_path(str(self.db_path) + "-wal"),
             normalize_path(str(self.db_path) + "-shm"),
         }
-        from app.core.config import get_app_data_dir, get_default_logs_dir
+        from app.core.config import get_app_data_dir, get_default_logs_dir, get_project_root
 
         paths.add(normalize_path(get_default_logs_dir()))
         paths.add(normalize_path(get_app_data_dir() / "logs"))
+        # Slot downloads and updater work dirs must not re-enter the index.
+        try:
+            install = get_project_root()
+            paths.add(normalize_path(install / ".updates"))
+            for child in install.iterdir():
+                name = child.name.lower()
+                if child.is_dir() and (
+                    name.startswith("update_") or name.startswith("work_")
+                ):
+                    paths.add(normalize_path(child))
+        except OSError:
+            pass
         return paths
 
     def _iter_root_files(
@@ -388,6 +459,7 @@ class Indexer:
         *,
         metadata_backend: str,
         on_progress,
+        walk_state: WalkState | None = None,
     ):
         """Yield ScannedFile from MFT (if requested/available) or scandir."""
         use_mft = metadata_backend == "mft"
@@ -437,6 +509,7 @@ class Indexer:
             excluded_patterns=self.config.excluded_patterns,
             extra_paths_to_skip=skip_paths,
             on_progress=on_progress,
+            walk_state=walk_state,
         )
 
     def _scan_root(
@@ -489,6 +562,7 @@ class Indexer:
         max_bytes = self.config.max_content_bytes()
         last_progress_t = time.monotonic()
         base_total = total_so_far or ScanStats()
+        walk_state = WalkState()
         workers = self.config.resolved_worker_threads()
         max_inflight = max(workers * 3, workers + 2)
 
@@ -584,6 +658,7 @@ class Indexer:
                     skip_paths,
                     metadata_backend=metadata_backend,
                     on_progress=_heartbeat,
+                    walk_state=walk_state,
                 ):
                     stats.files_scanned += 1
                     try:
@@ -601,6 +676,9 @@ class Indexer:
                                 if len(seen_batch) >= 500:
                                     _flush_seen_batch()
                                 stats.unchanged += 1
+                                perf_s = get_active_perf()
+                                if perf_s is not None:
+                                    perf_s.note_metadata_only()
                                 _maybe_progress(scanned.filepath)
                                 continue
 
@@ -625,6 +703,9 @@ class Indexer:
                                     if len(seen_batch) >= 500:
                                         _flush_seen_batch()
                                     stats.unchanged += 1
+                                    perf_s = get_active_perf()
+                                    if perf_s is not None:
+                                        perf_s.note_metadata_only()
                                     _maybe_progress(scanned.filepath)
                                     continue
 
@@ -643,6 +724,10 @@ class Indexer:
                             root_id=root_id,
                             scan_id=scan_id,
                         )
+                        if needs_parse:
+                            perf_s = get_active_perf()
+                            if perf_s is not None:
+                                perf_s.note_content_read(scanned.file_size)
                         if needs_parse and workers > 1:
                             _wait_slot()
                             fut = pool.submit(
@@ -685,9 +770,19 @@ class Indexer:
             _flush_seen_batch()
             _flush_progress("", force=True)
 
-            # Only delete missing after successful full walk
-            deleted = db.delete_missing_for_root(conn, root_id, scan_id)
-            stats.deleted = deleted
+            # Only delete missing after a complete walk. Skipped directories keep their rows.
+            if walk_state.incomplete:
+                logger.warning(
+                    "Incomplete walk for %s (%d dirs skipped) — keeping previous rows",
+                    root_path,
+                    len(walk_state.skipped_dirs),
+                )
+                db.set_meta(conn, f"root_{root_id}_rescan", "1")
+                stats.deleted = 0
+            else:
+                deleted = db.delete_missing_for_root(conn, root_id, scan_id)
+                stats.deleted = deleted
+                db.set_meta(conn, f"root_{root_id}_rescan", "")
             conn.commit()
 
             db.update_scan_root_stats(
@@ -935,10 +1030,17 @@ class Indexer:
         return out
 
     def _root_for_path(self, roots: list, norm: str):
+        """Prefer the deepest matching scan root when folders are nested."""
+        best = None
+        best_len = -1
         for root in roots:
-            if _path_under_root(norm, root.path):
-                return root
-        return None
+            if not _path_under_root(norm, root.path):
+                continue
+            length = len(os.path.normcase(os.path.normpath(root.path)).rstrip("\\/"))
+            if length > best_len:
+                best = root
+                best_len = length
+        return best
 
     def _parent_excluded(self, path_obj: Path, root_path: str) -> bool:
         root_n = os.path.normcase(os.path.normpath(root_path))
@@ -1014,6 +1116,7 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_logging("localsearch.indexer", logfile="indexer.log", verbose=args.verbose)
     logging.getLogger("app").setLevel(logging.DEBUG if args.verbose else logging.INFO)
+    set_process_below_normal_priority()
 
     if not args.scan and not args.rebuild and not args.files:
         args.scan = True

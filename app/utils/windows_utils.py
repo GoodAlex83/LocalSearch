@@ -190,6 +190,7 @@ def gui_command(*, show: bool = True) -> list[str]:
 
 def start_gui_process(*, show: bool = True) -> subprocess.Popen:
     from app.core.config import get_project_root
+    from app.update.pyi_env import env_for_independent_frozen
 
     cmd = gui_command(show=show)
     creationflags = 0
@@ -203,6 +204,7 @@ def start_gui_process(*, show: bool = True) -> subprocess.Popen:
         creationflags=creationflags,
         cwd=str(get_project_root()),
         close_fds=True,
+        env=env_for_independent_frozen(),
     )
 
 
@@ -224,6 +226,7 @@ def agent_command() -> list[str]:
 
 def start_agent_process() -> subprocess.Popen:
     from app.core.config import get_project_root
+    from app.update.pyi_env import env_for_independent_frozen
 
     cmd = agent_command()
     creationflags = 0
@@ -238,6 +241,7 @@ def start_agent_process() -> subprocess.Popen:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
+        env=env_for_independent_frozen(),
         creationflags=creationflags,
         cwd=str(get_project_root()),
         close_fds=True,

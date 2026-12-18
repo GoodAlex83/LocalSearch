@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from app.core import database as db
@@ -241,3 +242,81 @@ def test_search_filename_fast(app_config: AppConfig, sample_docs: Path) -> None:
 def test_overlay_on_hotkey_default() -> None:
     cfg = AppConfig()
     assert cfg.overlay_on_hotkey is True
+
+
+def test_min_chars_and_ext_keep_short_text(app_config: AppConfig, tmp_path: Path) -> None:
+    root = tmp_path / "short"
+    root.mkdir()
+    (root / "ab.txt").write_text("alpha", encoding="utf-8")
+    (root / "example.txt").write_text("example", encoding="utf-8")
+    (root / "other.pdf").write_text("%PDF", encoding="utf-8")
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn, min_chars=2)
+        assert any(r.filename == "ab.txt" for r in engine.search("ab"))
+        filtered = engine.search("ab ext:txt")
+        assert any(r.filename == "ab.txt" for r in filtered)
+        assert all(r.extension == ".txt" for r in filtered)
+        assert engine.search("a") == []
+
+
+def test_path_matches_and_stable_pagination(app_config: AppConfig, tmp_path: Path) -> None:
+    root = tmp_path / "pages"
+    nested = root / "myexample"
+    nested.mkdir(parents=True)
+    (root / "example.txt").write_text("top", encoding="utf-8")
+    (root / "second.txt").write_text("other root file", encoding="utf-8")
+    for i in range(5):
+        (nested / f"n{i}.txt").write_text(f"nested {i}", encoding="utf-8")
+    stamp = 1_700_000_000
+    for path in root.rglob("*.txt"):
+        os.utime(path, (stamp, stamp))
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn, min_chars=2)
+        page1 = engine.search_page("example ext:txt", limit=2, offset=0)
+        page2 = engine.search_page("example ext:txt", limit=2, offset=2)
+        page3 = engine.search_page("example ext:txt", limit=2, offset=4)
+        ids1 = [r.id for r in page1.results]
+        ids2 = [r.id for r in page2.results]
+        ids3 = [r.id for r in page3.results]
+        assert len(ids1) == 2
+        assert len(ids2) == 2
+        assert len(ids3) == 2
+        assert ids1 != ids2
+        assert len(set(ids1 + ids2 + ids3)) == 6
+        more = engine.search_page("example ext:txt", limit=2, offset=6)
+        assert more.results == []
+        names = {r.filename for r in page1.results + page2.results + page3.results}
+        assert "example.txt" in names
+        assert any(name.startswith("n") for name in names)
+
+
+def test_path_prefix_limits_results(app_config: AppConfig, tmp_path: Path) -> None:
+    root = tmp_path / "scope"
+    a = root / "alpha"
+    b = root / "beta"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    (a / "hit.txt").write_text("same", encoding="utf-8")
+    (b / "hit.txt").write_text("same", encoding="utf-8")
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn, min_chars=2)
+        scoped = engine.search_page("hit", path_prefix=str(a), limit=10)
+        assert scoped.results
+        assert all(str(a) in r.filepath for r in scoped.results)
+        assert all(str(b) not in r.filepath for r in scoped.results)
+
+
+def test_ukrainian_name_and_exclusion(app_config: AppConfig, tmp_path: Path) -> None:
+    root = tmp_path / "ua_pages"
+    root.mkdir()
+    (root / "звіт.txt").write_text("річний", encoding="utf-8")
+    (root / "чернетка.txt").write_text("чернетка звіту", encoding="utf-8")
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn, min_chars=2)
+        hits = engine.search("звіт -чернетка")
+        assert any(r.filename == "звіт.txt" for r in hits)
+        assert all(r.filename != "чернетка.txt" for r in hits)

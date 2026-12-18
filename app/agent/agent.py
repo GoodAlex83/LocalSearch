@@ -199,8 +199,9 @@ class AgentApp:
 
     def _app_version(self) -> str:
         from app import __version__ as pkg_version
+        from app.update.session import installed_display_version
 
-        return (getattr(self.config, "version", None) or pkg_version or "").strip()
+        return installed_display_version(pkg_version, getattr(self.config, "version", None))
 
     def _versioned_tooltip(self, *, hotkey: str | None = None) -> str:
         ver = self._app_version()
@@ -487,10 +488,10 @@ class AgentApp:
         if not getattr(self.config, "ntfs_usn_live", False):
             return
         try:
-            from app.indexer.mft_service import consume_queue
+            from app.indexer.mft_service import ack_queue, peek_queue
         except Exception:
             return
-        events = consume_queue(max_items=300)
+        events, line_count = peek_queue(max_items=300)
         if not events:
             return
         paths: list[str] = []
@@ -502,20 +503,30 @@ class AgentApp:
             seen.add(path)
             paths.append(path)
         if not paths:
+            ack_queue(line_count)
             return
         self._usn_active = True
         logger.info("USN queue: %d paths to reindex/delete", len(paths))
-        if len(paths) <= 200:
-            import threading
-
-            threading.Thread(
-                target=self._run_targeted_index,
-                args=(paths,),
-                daemon=True,
-                name="UsnTargetedIndexer",
-            ).start()
-        else:
+        if len(paths) > 200:
+            try:
+                path = load_config().resolved_database_path()
+                db.ensure_db(path)
+                with db.db_connection(path) as conn:
+                    db.set_meta(conn, "needs_reconcile", "1")
+                    conn.commit()
+            except Exception:
+                logger.debug("Could not mark needs_reconcile", exc_info=True)
             self.request_scan(force=True)
+            ack_queue(line_count)
+            return
+        import threading
+
+        threading.Thread(
+            target=self._run_targeted_index,
+            args=(paths, line_count),
+            daemon=True,
+            name="UsnTargetedIndexer",
+        ).start()
 
     def _on_watcher_change(self, paths: set[str] | None = None) -> None:
         if not self.act_auto.isChecked():
@@ -537,14 +548,14 @@ class AgentApp:
         else:
             self.request_scan(force=True)
 
-    def _run_targeted_index(self, paths: list[str]) -> None:
+    def _run_targeted_index(self, paths: list[str], queue_lines: int | None = None) -> None:
         from app.indexer.indexer import Indexer, IndexerLock, IndexerLockError
 
         lock = IndexerLock()
         try:
             lock.acquire()
         except IndexerLockError:
-            logger.info("Indexer is busy — skip targeted update")
+            logger.info("Indexer is busy — leave queue events for the next poll")
             return
         failed = False
         try:
@@ -559,6 +570,10 @@ class AgentApp:
                 stats.unchanged,
                 stats.parse_errors,
             )
+            if queue_lines:
+                from app.indexer.mft_service import ack_queue
+
+                ack_queue(queue_lines)
         except Exception:
             logger.exception("Targeted index failed, fallback to scan")
             failed = True
@@ -639,12 +654,20 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0
 
-    # Sync autostart with config on start
+    # Sync autostart with config on start. Retarget only an existing entry
+    # for this copy; a disabled (missing) value is not created here unless
+    # the user left agent_autostart on in settings.
     cfg = load_config()
     try:
+        from app.agent.autostart import (
+            autostart_points_at_this_copy,
+            retarget_autostart_if_ours,
+        )
+
+        retarget_autostart_if_ours()
         if cfg.agent_autostart and not is_autostart_enabled():
             enable_autostart()
-        elif not cfg.agent_autostart and is_autostart_enabled():
+        elif not cfg.agent_autostart and autostart_points_at_this_copy():
             disable_autostart()
     except Exception:
         logger.debug("Autostart sync failed", exc_info=True)

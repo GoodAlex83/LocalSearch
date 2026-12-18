@@ -15,6 +15,15 @@ logger = logging.getLogger(__name__)
 APP_SERVER_NAME = "LocalSearchGuiSingleInstance"
 MUTEX_NAME = "Local\\LocalSearchGuiSingleInstanceMutex"
 SHOW_COMMAND = b"SHOW\n"
+QUIT_COMMAND = b"QUIT\n"
+
+
+def is_quit_command(data: bytes) -> bool:
+    """QUIT asks this instance to exit. SHOW must not be treated as quit."""
+    raw = bytes(data or b"")
+    if b"SHOW" in raw:
+        return False
+    return b"QUIT" in raw
 
 # Keep mutex handle alive for process lifetime (prevent GC release).
 _mutex_handle: Any = None
@@ -64,6 +73,7 @@ class SingleInstanceServer(QObject):
     """Listen for secondary instances asking to raise the main window."""
 
     show_requested = Signal()
+    quit_requested = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -93,7 +103,10 @@ class SingleInstanceServer(QObject):
         data = bytes(sock.readAll())
         if not data:
             return
-        if SHOW_COMMAND.strip() in data or b"SHOW" in data:
+        if is_quit_command(data):
+            logger.info("QUIT requested via single-instance socket")
+            self.quit_requested.emit()
+        elif SHOW_COMMAND.strip() in data or b"SHOW" in data:
             logger.info("SHOW requested via single-instance socket")
             self.show_requested.emit()
         sock.disconnectFromServer()

@@ -388,24 +388,41 @@ class SettingsDialog(QDialog):
 
     def _build_about_box(self) -> QGroupBox:
         from app import __version__ as pkg_version
+        from app.update.session import installed_display_version
 
         box = QGroupBox("Про програму")
         form = QFormLayout(box)
-        ver = getattr(self.config, "version", "") or pkg_version
+        ver = installed_display_version(pkg_version, getattr(self.config, "version", None))
         self.lbl_version = QLabel(f"LocalSearch {ver}")
         form.addRow("Версія:", self.lbl_version)
 
-        self.update_source_combo = QComboBox()
-        self.update_source_combo.addItem("GitHub Releases (рекомендовано)", "github")
-        self.update_source_combo.addItem("Cloudflare R2 (опційно)", "r2")
-        src = (getattr(self.config, "update_source", None) or "github").strip().lower()
-        sidx = self.update_source_combo.findData(src if src in ("github", "r2") else "github")
-        if sidx >= 0:
-            self.update_source_combo.setCurrentIndex(sidx)
-        self.update_source_combo.setToolTip(
-            "Публічні збірки — GitHub Releases. R2 лише якщо мейнтейнер публікує туди."
-        )
-        form.addRow("Канал оновлень:", self.update_source_combo)
+        self.combo_reveal = QComboBox()
+        self.combo_reveal.addItem("Як у Windows", "windows")
+        self.combo_reveal.addItem("Arke", "arke")
+        self.combo_reveal.addItem("Автоматично", "auto")
+        current = getattr(self.config, "reveal_with", "windows") or "windows"
+        index = self.combo_reveal.findData(current)
+        self.combo_reveal.setCurrentIndex(index if index >= 0 else 0)
+        form.addRow("Показувати файл у:", self.combo_reveal)
+        self.edit_arke = QLineEdit(getattr(self.config, "arke_exe", "") or "")
+        self.edit_arke.setPlaceholderText(r"%LOCALAPPDATA%\Programs\Arke\arke.exe")
+        form.addRow("Шлях до Arke:", self.edit_arke)
+        self.chk_arke_tab = QCheckBox("У новій вкладці")
+        self.chk_arke_tab.setChecked(bool(getattr(self.config, "arke_new_tab", False)))
+        form.addRow("", self.chk_arke_tab)
+        self.chk_arke_folder = QCheckBox("Пошук у поточній папці Arke")
+        self.chk_arke_folder.setChecked(bool(getattr(self.config, "arke_folder_search", False)))
+        self.chk_arke_folder.setToolTip("Кнопка «Папка Arke» обмежує пошук активною вкладкою")
+        form.addRow("", self.chk_arke_folder)
+        arke_btns = QHBoxLayout()
+        btn_check_arke = QPushButton("Перевірити Arke")
+        btn_check_arke.clicked.connect(self._check_arke)
+        arke_btns.addWidget(btn_check_arke)
+        arke_btns.addStretch(1)
+        form.addRow("", arke_btns)
+
+        self.config.update_source = "github"
+        form.addRow("Канал оновлень:", QLabel("GitHub Releases"))
 
         self.edit_github_repo = QLineEdit(getattr(self.config, "github_repo", "") or "")
         self.edit_github_repo.setPlaceholderText("owner/LocalSearch")
@@ -476,8 +493,7 @@ class SettingsDialog(QDialog):
                 self,
                 "Оновлення",
                 "Канал оновлень не налаштовано.\n"
-                "Для GitHub вкажіть repo (owner/name);\n"
-                "для R2 потрібен update_base_url.",
+                "Вкажіть репозиторій GitHub (owner/name).",
             )
             return
         signals = UpdateCheckSignals(self)
@@ -486,10 +502,14 @@ class SettingsDialog(QDialog):
             prompt_and_apply_update(self, self.config, manifest)
 
         def on_none() -> None:
+            from app import __version__ as pkg_version
+            from app.update.session import installed_display_version
+
+            shown = installed_display_version(pkg_version, getattr(self.config, "version", None))
             QMessageBox.information(
                 self,
                 "Оновлення",
-                f"Встановлена актуальна версія ({self.config.version or '?'}).",
+                f"Встановлена актуальна версія ({shown or '?'}).",
             )
 
         def on_error(msg: str) -> None:
@@ -499,6 +519,31 @@ class SettingsDialog(QDialog):
         signals.none.connect(on_none)
         signals.error.connect(on_error)
         check_updates_async(self.config, signals)
+
+    def _check_arke(self) -> None:
+        from app.integrations.arke import commands_supported, find_arke_exe
+
+        exe = find_arke_exe(self.edit_arke.text().strip() or None)
+        if exe is None:
+            QMessageBox.warning(
+                self,
+                "Arke",
+                "arke.exe не знайдено. Вкажіть абсолютний шлях або встановіть Arke.",
+            )
+            return
+        try:
+            ok = commands_supported(exe)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Arke", f"{exe}\nПомилка: {exc}")
+            return
+        if ok:
+            QMessageBox.information(self, "Arke", f"Знайдено:\n{exe}\nПротокол v1 підтримується.")
+        else:
+            QMessageBox.warning(
+                self,
+                "Arke",
+                f"Знайдено:\n{exe}\nКоманда commands не підтвердила підтримку API.",
+            )
 
     def _open_installer_page(self) -> None:
         from app.update.gui_updates import open_installer_download_page
@@ -718,7 +763,19 @@ class SettingsDialog(QDialog):
                 is_helper_running,
             )
 
-            install_helper()
+            result = install_helper()
+            if result.get("indexing") != "mft":
+                self.chk_ntfs_fast.setChecked(False)
+                self.chk_ntfs_usn.setChecked(False)
+                self.lbl_mft_helper.setText(
+                    "Helper: звичайна індексація · " + str(result.get("message") or "")
+                )
+                QMessageBox.warning(
+                    self,
+                    "NTFS helper",
+                    str(result.get("message") or "Залишено звичайну індексацію."),
+                )
+                return
             self.chk_ntfs_fast.setChecked(True)
             self.chk_ntfs_usn.setChecked(True)
             installed = is_helper_installed()
@@ -1114,10 +1171,14 @@ class SettingsDialog(QDialog):
         self.config.theme = self._theme_value
         self.config.accent_color = self._accent_value
         self.config.ui_font_scale = self._scale_value
-        if hasattr(self, "update_source_combo"):
-            self.config.update_source = self.update_source_combo.currentData() or "github"
+        self.config.update_source = "github"
         if hasattr(self, "edit_github_repo"):
             self.config.github_repo = self.edit_github_repo.text().strip().strip("/")
+        if hasattr(self, "combo_reveal"):
+            self.config.reveal_with = str(self.combo_reveal.currentData() or "windows")
+            self.config.arke_exe = self.edit_arke.text().strip()
+            self.config.arke_new_tab = self.chk_arke_tab.isChecked()
+            self.config.arke_folder_search = self.chk_arke_folder.isChecked()
         # Agent
         self.config.agent_autostart = self.chk_agent_autostart.isChecked()
         self.config.hide_to_tray_on_close = self.chk_hide_close.isChecked()

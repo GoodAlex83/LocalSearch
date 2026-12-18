@@ -8,7 +8,66 @@ Flags:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from pathlib import Path
+
+
+def _run_update_probe() -> int:
+    """Start Qt, then write the ready flag from the first event-loop turn."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtNetwork import QLocalServer
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from app import __version__
+    from app.update.probe import database_is_available, dump_ready, probe_should_publish, ready_document
+
+    expect = os.environ.get("LOCALSEARCH_UPDATE_EXPECT_VERSION", "").strip()
+    txn = os.environ.get("LOCALSEARCH_UPDATE_TRANSACTION", "").strip()
+    slot = os.environ.get("LOCALSEARCH_SLOT_DIR", "").strip()
+    database = os.environ.get("LOCALSEARCH_UPDATE_DATABASE", "").strip()
+    root = Path(os.environ.get("LOCALSEARCH_INSTALL_ROOT") or Path(sys.executable).resolve().parent)
+    if expect and expect != __version__:
+        return 3
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    window = QWidget()
+    window.setWindowTitle("LocalSearch")
+    server = QLocalServer()
+
+    def publish() -> None:
+        window_ready = bool(window.winId())
+        ipc_ready = bool(txn) and server.listen(f"LocalSearchUpdateProbe-{txn}")
+        db_ready = database_is_available(database)
+        if not probe_should_publish(
+            loop_started=True,
+            window_ready=window_ready,
+            ipc_ready=ipc_ready,
+            db_ready=db_ready,
+        ):
+            app.exit(4)
+            return
+        ready = root / ".updates" / f"ready-{txn}.flag"
+        ready.parent.mkdir(parents=True, exist_ok=True)
+        slot_name = Path(slot).name if slot else ""
+        ready.write_text(
+            dump_ready(
+                ready_document(
+                    transaction=txn,
+                    version=__version__,
+                    slot=slot_name,
+                    pid=os.getpid(),
+                    loop_started=True,
+                    window_ready=window_ready,
+                    ipc_ready=ipc_ready,
+                    db_ready=db_ready,
+                )
+            ),
+            encoding="utf-8",
+        )
+
+    QTimer.singleShot(0, publish)
+    return app.exec()
 
 
 def _run_indexer(argv: list[str]) -> int:
@@ -57,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_logging("localsearch.app", logfile="application.log")
 
+    # Updater probe: signal readiness without mutating user data / auto-index.
+    probe = os.environ.get("LOCALSEARCH_UPDATE_PROBE", "").strip() == "1"
+    if probe:
+        return _run_update_probe()
+
     # One GUI only: LocalSearch.exe and pythonw -m app.main share a Windows mutex.
     if not ensure_single_gui_instance():
         return 0
@@ -92,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     server = SingleInstanceServer(app)
     server.start()
     server.show_requested.connect(on_show_requested)
+    server.quit_requested.connect(app.quit)
 
     # First-run / direct launch: full window. Hotkey/--show: compact overlay.
     if not config.first_run_completed:

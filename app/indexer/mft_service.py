@@ -54,19 +54,42 @@ def append_queue(events: list[dict]) -> None:
             fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
 
-def consume_queue(max_items: int = 500) -> list[dict]:
-    """Read and remove up to max_items events from the queue (agent side)."""
+def peek_queue(max_items: int = 500) -> tuple[list[dict], int]:
+    """Read up to max_items events without removing them. Returns (events, line_count)."""
     path = queue_path()
     if not path.exists():
-        return []
+        return [], 0
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return []
+        return [], 0
     if not lines:
-        return []
+        return [], 0
     take = lines[:max_items]
-    rest = lines[max_items:]
+    out: list[dict] = []
+    for line in take:
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            out.append(json.loads(text))
+        except json.JSONDecodeError:
+            continue
+    return out, len(take)
+
+
+def ack_queue(line_count: int) -> None:
+    """Drop the first line_count source lines after a successful commit."""
+    if line_count <= 0:
+        return
+    path = queue_path()
+    if not path.exists():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    rest = lines[line_count:]
     try:
         if rest:
             path.write_text("\n".join(rest) + "\n", encoding="utf-8")
@@ -74,16 +97,13 @@ def consume_queue(max_items: int = 500) -> list[dict]:
             path.write_text("", encoding="utf-8")
     except OSError:
         pass
-    out: list[dict] = []
-    for line in take:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
+
+
+def consume_queue(max_items: int = 500) -> list[dict]:
+    """Read and remove up to max_items events. Prefer peek_queue + ack_queue."""
+    events, count = peek_queue(max_items)
+    ack_queue(count)
+    return events
 
 
 def load_states() -> dict[str, dict]:
@@ -105,19 +125,180 @@ def save_states(states: dict[str, dict]) -> None:
     tmp.replace(path)
 
 
+def _path_is_in_slot(path: Path) -> bool:
+    parts = [part.casefold() for part in path.resolve().parts]
+    return ".updates" in parts and "slots" in parts
+
+
+def _command_points_at_slot(command: str) -> bool:
+    text = command.replace("/", "\\").casefold()
+    return "\\.updates\\slots\\" in text
+
+
+def stable_helper_executable() -> Path | None:
+    """Root LocalSearch.exe. Never an EXE inside .updates/slots."""
+    if not getattr(sys, "frozen", False):
+        return None
+    from app.update.slots import install_root_from_exe
+
+    root = install_root_from_exe(sys.executable)
+    exe = (root / "LocalSearch.exe").resolve()
+    if _path_is_in_slot(exe) or not exe.is_file():
+        return None
+    return exe
+
+
+def parse_scheduled_task(text: str) -> dict:
+    """Read enabled state and the command from schtasks /Query /V /FO LIST output."""
+    enabled: bool | None = None
+    command = ""
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key_l = key.strip().casefold()
+        value_s = value.strip()
+        if "task to run" in key_l or "завдання для виконання" in key_l:
+            command = value_s
+        if "scheduled task state" in key_l or "стан запланованого завдання" in key_l:
+            low = value_s.casefold()
+            if "disabled" in low or "вимк" in low:
+                enabled = False
+            elif "enabled" in low or "увімк" in low:
+                enabled = True
+    return {"enabled": enabled, "command": command}
+
+
+def helper_migration_commands(
+    *,
+    new_exe: Path | None,
+    query_text: str | None,
+    dev_command: str | None = None,
+) -> dict:
+    """Plan the scheduled-task change. A disabled task stays disabled."""
+    if new_exe is not None and (_path_is_in_slot(new_exe) or '"' in str(new_exe)):
+        return {
+            "action": "refuse",
+            "commands": [],
+            "indexing": "normal",
+            "message": "Завдання NTFS не можна запускати зі слота версії.",
+        }
+    if new_exe is not None:
+        tr = f"{new_exe} --mft-daemon"
+    elif dev_command and not _command_points_at_slot(dev_command):
+        tr = dev_command
+    else:
+        return {
+            "action": "refuse",
+            "commands": [],
+            "indexing": "normal",
+            "message": "Немає кореневого LocalSearch.exe. Залишено звичайну індексацію.",
+        }
+    if _command_points_at_slot(tr):
+        return {
+            "action": "refuse",
+            "commands": [],
+            "indexing": "normal",
+            "message": "Завдання NTFS не можна запускати зі слота версії.",
+        }
+
+    current = parse_scheduled_task(query_text or "")
+    if query_text and current["enabled"] is False:
+        return {
+            "action": "unchanged",
+            "commands": [],
+            "indexing": "normal",
+            "message": "Завдання вимкнене. Воно лишається вимкненим.",
+        }
+    if (
+        current["command"]
+        and not _command_points_at_slot(current["command"])
+        and current["command"].casefold().strip('"') == tr.casefold()
+    ):
+        return {
+            "action": "unchanged",
+            "commands": [],
+            "indexing": "mft",
+            "message": "Завдання вже вказує на корінь встановлення.",
+        }
+
+    create = (
+        f"schtasks /Create /F /TN {SERVICE_TASK_NAME} /SC ONLOGON "
+        f'/RL HIGHEST /TR "{tr}"'
+    )
+    commands = [create]
+    if not query_text:
+        commands.append(f"schtasks /Run /TN {SERVICE_TASK_NAME}")
+    return {
+        "action": "migrate",
+        "commands": commands,
+        "indexing": "mft",
+        "message": "Потрібен UAC, щоб перенести завдання на кореневий файл.",
+    }
+
+
+def query_helper_task() -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        return subprocess.check_output(
+            ["schtasks", "/Query", "/TN", SERVICE_TASK_NAME, "/V", "/FO", "LIST"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _save_indexing_mode(mode: str) -> None:
+    cfg = load_config()
+    if mode == "mft":
+        cfg.ntfs_fast_index = True
+        cfg.ntfs_usn_live = True
+        cfg.metadata_backend = "mft"
+    else:
+        cfg.ntfs_usn_live = False
+        cfg.metadata_backend = "scandir"
+    save_config(cfg)
+
+
+def apply_helper_plan(plan: dict) -> dict:
+    """Run the planned UAC command. Refusal leaves the existing task and normal indexing."""
+    if plan.get("action") == "unchanged":
+        if plan.get("indexing") == "mft":
+            _save_indexing_mode("mft")
+        return plan
+    if plan.get("action") != "migrate":
+        _save_indexing_mode("normal")
+        return plan
+    try:
+        _run_elevated_schtasks(list(plan.get("commands") or []))
+    except (PermissionError, RuntimeError) as exc:
+        _save_indexing_mode("normal")
+        return {
+            **plan,
+            "action": "refused",
+            "indexing": "normal",
+            "message": f"UAC відхилено. Залишено звичайну індексацію. {exc}",
+        }
+    _save_indexing_mode("mft")
+    return plan
+
+
 def _daemon_launch_parts() -> tuple[str, str, list[str]]:
     """
     Return (cwd, executable, argv_tail) for the elevated USN daemon.
 
-    Frozen installs must use LocalSearch.exe --mft-daemon (not ``-m``).
+    Frozen installs must use the root LocalSearch.exe, never a version slot.
     """
     root = get_project_root()
     if getattr(sys, "frozen", False):
-        exe = Path(sys.executable).resolve()
-        # Prefer LocalSearch.exe next to whatever frozen binary started us
-        gui = exe.parent / "LocalSearch.exe"
-        target = gui if gui.is_file() else exe
-        return str(root), str(target), ["--mft-daemon"]
+        target = stable_helper_executable()
+        if target is None:
+            raise RuntimeError("Немає кореневого LocalSearch.exe поза слотом")
+        return str(target.parent), str(target), ["--mft-daemon"]
     py = sys.executable
     if py.lower().endswith("python.exe"):
         pyw = Path(py).with_name("pythonw.exe")
@@ -225,27 +406,29 @@ def _schtasks_tr_command() -> str:
     return " ".join([exe, *args])
 
 
-def install_helper() -> None:
-    """Install elevated scheduled task that keeps the USN daemon running."""
+def install_helper() -> dict:
+    """Point the elevated task at the root EXE. Never at a version slot.
+
+    UAC is explicit. A disabled task stays disabled. If UAC is refused, the
+    existing task is left untouched and indexing stays on the normal scanner.
+    """
     if sys.platform != "win32":
         raise RuntimeError("Windows only")
-    tr = _schtasks_tr_command()
-    create = (
-        f'schtasks /Create /F /TN {SERVICE_TASK_NAME} /SC ONLOGON '
-        f'/RL HIGHEST /TR "{tr}"'
+    if getattr(sys, "frozen", False):
+        exe = stable_helper_executable()
+        dev_command = None
+    else:
+        exe = None
+        _cwd, py, args = _daemon_launch_parts()
+        dev_command = " ".join([py, *args])
+    plan = helper_migration_commands(
+        new_exe=exe,
+        query_text=query_helper_task(),
+        dev_command=dev_command,
     )
-    run = f"schtasks /Run /TN {SERVICE_TASK_NAME}"
-    _run_elevated_schtasks([create, run])
-    if not is_helper_installed():
-        raise RuntimeError(
-            "Задачу Планувальника не створено. Підтвердіть UAC і повторіть."
-        )
-    cfg = load_config()
-    cfg.ntfs_fast_index = True
-    cfg.ntfs_usn_live = True
-    cfg.metadata_backend = "mft"
-    save_config(cfg)
-    logger.info("Installed scheduled task %s /TR %s", SERVICE_TASK_NAME, tr)
+    result = apply_helper_plan(plan)
+    logger.info("NTFS helper plan %s: %s", result.get("action"), result.get("message"))
+    return result
 
 
 def uninstall_helper() -> None:
@@ -340,7 +523,7 @@ def run_daemon(*, poll_seconds: float = 2.0) -> int:
                 state = states.get(letter)
                 if state is None:
                     continue
-                new_state, upsert, deleted = collect_changed_paths(
+                new_state, upsert, deleted, rescan_roots = collect_changed_paths(
                     state, root_list, wait_ms=0
                 )
                 states[letter] = new_state
@@ -348,6 +531,8 @@ def run_daemon(*, poll_seconds: float = 2.0) -> int:
                     events.append({"op": "upsert", "path": p, "ts": int(time.time())})
                 for p in deleted:
                     events.append({"op": "delete", "path": p, "ts": int(time.time())})
+                for p in rescan_roots:
+                    events.append({"op": "upsert", "path": p, "ts": int(time.time())})
 
             if events:
                 append_queue(events)

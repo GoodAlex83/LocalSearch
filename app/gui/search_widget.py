@@ -22,14 +22,23 @@ class SearchWidget(QWidget):
     """Big search field + mode segmented control + type filter."""
 
     query_changed = Signal(str, object, str)  # text, SearchMode, doc_type
+    text_edited = Signal(str)
+    short_query_hint = Signal(str)
     settings_requested = Signal()
     reindex_requested = Signal()
     updates_requested = Signal()
     theme_toggle_requested = Signal()
 
-    def __init__(self, debounce_ms: int = 150, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        debounce_ms: int = 150,
+        parent: QWidget | None = None,
+        *,
+        min_chars: int = 3,
+    ) -> None:
         super().__init__(parent)
         self._mode = SearchMode.EVERYWHERE
+        self._min_chars = max(1, int(min_chars))
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(debounce_ms)
@@ -58,6 +67,11 @@ class SearchWidget(QWidget):
 
         attach_operator_completer(self.search_field)
         hero_layout.addWidget(self.search_field)
+
+        self.hint_label = QLabel("")
+        self.hint_label.setObjectName("hintLabel")
+        self.hint_label.setVisible(False)
+        hero_layout.addWidget(self.hint_label)
 
         self.result_count = QLabel("")
         self.result_count.setObjectName("resultCountLabel")
@@ -135,13 +149,27 @@ class SearchWidget(QWidget):
         self._mode = mode
         self._emit_query()
 
-    def _on_text(self, _text: str) -> None:
+    def _on_text(self, text: str) -> None:
+        self.text_edited.emit(text)
+        stripped = text.strip()
+        if stripped and len(stripped) < self._min_chars and ":" not in stripped:
+            msg = f"Введіть ще щонайменше {self._min_chars - len(stripped)} симв."
+            self.hint_label.setText(msg)
+            self.hint_label.setVisible(True)
+            self.short_query_hint.emit(msg)
+        else:
+            self.hint_label.clear()
+            self.hint_label.setVisible(False)
+            self.short_query_hint.emit("")
         self._debounce.start()
 
     def _emit_query(self) -> None:
         self._debounce.stop()
         doc_type = self.type_combo.currentData() or "all"
         self.query_changed.emit(self.search_field.text(), self._mode, doc_type)
+
+    def set_min_chars(self, value: int) -> None:
+        self._min_chars = max(1, int(value))
 
     def set_result_count(self, primary: int, *, similar: int = 0, has_more: bool = False) -> None:
         if primary <= 0 and similar <= 0:

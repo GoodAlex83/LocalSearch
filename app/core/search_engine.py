@@ -467,8 +467,9 @@ def _rank_text(query: str) -> str:
 class SearchEngine:
     """Read-only search against the LocalSearch SQLite index."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, min_chars: int = 3) -> None:
         self._conn = conn
+        self._min_chars = max(1, int(min_chars))
 
     def search(
         self,
@@ -523,9 +524,16 @@ class SearchEngine:
         limit: int = 100,
         offset: int = 0,
         include_similar: bool = True,
+        min_chars: int | None = None,
+        path_prefix: str | None = None,
     ) -> SearchPage:
+        from dataclasses import replace
+
+        threshold = self._min_chars if min_chars is None else max(1, int(min_chars))
         parsed = parse_search_query(query)
         query = parsed.text
+        if path_prefix and not parsed.path_contains:
+            parsed = replace(parsed, path_contains=path_prefix.rstrip("\\/"))
         if parsed.type_alias and document_type == "all":
             document_type = parsed.type_alias
         if parsed.ext and document_type == "all":
@@ -547,10 +555,8 @@ class SearchEngine:
                 document_type != "all",
             ]
         )
-        if len(query) < 3 and not has_filters:
-            return SearchPage(results=[], similar=[])
-        if len(query) < 3 and has_filters:
-            # Filter-only query (e.g. ext:pdf dm:7d) — browse by metadata
+        # Empty text with filters browses by metadata. Short non-empty text still searches.
+        if not query and has_filters:
             results = self._filter_only_search(
                 parsed=parsed,
                 document_type=document_type,
@@ -559,6 +565,8 @@ class SearchEngine:
             )
             results = self._apply_open_recency(results)
             return SearchPage(results=results, similar=[])
+        if len(query) < threshold:
+            return SearchPage(results=[], similar=[])
 
         start = time.perf_counter()
         try:
@@ -623,7 +631,7 @@ class SearchEngine:
         FROM files f
         WHERE 1=1
         {type_sql}
-        ORDER BY f.modified_time DESC
+        ORDER BY f.modified_time DESC, f.id ASC
         LIMIT ? OFFSET ?
         """
         rows = self._conn.execute(sql, [*type_params, limit, offset]).fetchall()
@@ -752,9 +760,14 @@ class SearchEngine:
         JOIN files f ON f.id = files_fts.rowid
         WHERE {match_col} MATCH ?
         {type_sql}
-        ORDER BY rank_bucket ASC, bm25_score ASC, f.modified_time DESC
+        ORDER BY rank_bucket ASC, bm25_score ASC, f.modified_time DESC, f.id ASC
         LIMIT ? OFFSET ?
         """
+
+        # EVERYWHERE merges FTS and path hits before paging so path-only matches
+        # are not dropped when FTS already filled one page.
+        fetch_limit = (offset + limit) if mode == SearchMode.EVERYWHERE else limit
+        fetch_offset = 0 if mode == SearchMode.EVERYWHERE else offset
 
         params: list[object] = [
             exact,
@@ -765,22 +778,30 @@ class SearchEngine:
             q_lower,
             fts_query,
             *type_params,
-            limit,
-            offset,
+            fetch_limit,
+            fetch_offset,
         ]
 
         rows = self._conn.execute(sql, params).fetchall()
         results = [_row_to_result(r) for r in rows]
 
-        if mode == SearchMode.EVERYWHERE and len(results) < limit:
+        if mode == SearchMode.EVERYWHERE:
             path_results = self._path_search(
                 query,
                 parsed=parsed,
                 document_type=document_type,
-                limit=limit - len(results),
+                limit=fetch_limit,
                 exclude_ids={r.id for r in results},
             )
-            results.extend(path_results)
+            results = _merge_unique(results, path_results)
+            results.sort(
+                key=lambda r: (
+                    _result_rank_bucket(r, query),
+                    -int(r.modified_time or 0),
+                    int(r.id),
+                )
+            )
+            return results[offset : offset + limit]
 
         return results
 
@@ -809,6 +830,8 @@ class SearchEngine:
             )
             params.extend([like, like])
 
+        # SQL order is type_sql then exclude_sql — bind parameters the same way.
+        params.extend(type_params)
         exclude_sql = ""
         if exclude_ids:
             placeholders = ",".join("?" * len(exclude_ids))
@@ -826,10 +849,9 @@ class SearchEngine:
         WHERE {' AND '.join(clauses)}
         {type_sql}
         {exclude_sql}
-        ORDER BY f.modified_time DESC
+        ORDER BY f.modified_time DESC, f.id ASC
         LIMIT ?
         """
-        params.extend(type_params)
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_result(r) for r in rows]
@@ -924,6 +946,8 @@ class SearchEngine:
                 params.append(f"%{prefix}%")
             where_extra = " AND (" + " OR ".join(likes) + ")"
 
+        # Cap candidates so fuzzy scoring stays bounded on large indexes.
+        candidate_limit = max(limit * 40, 500)
         sql = f"""
         SELECT
             f.id, f.filename, f.filepath, f.parent_path, f.extension,
@@ -932,8 +956,12 @@ class SearchEngine:
         WHERE 1=1
         {type_sql}
         {where_extra}
+        ORDER BY f.modified_time DESC, f.id ASC
+        LIMIT ?
         """
-        rows = self._conn.execute(sql, [*type_params, *params]).fetchall()
+        rows = self._conn.execute(
+            sql, [*type_params, *params, candidate_limit]
+        ).fetchall()
 
         scored: list[tuple[float, SearchResult]] = []
         for row in rows:
@@ -978,6 +1006,36 @@ class SearchEngine:
             threshold=threshold,
         )
         return (list(existing) + similar)[:limit]
+
+
+def _merge_unique(
+    primary: list[SearchResult], extra: list[SearchResult]
+) -> list[SearchResult]:
+    seen = {item.id for item in primary}
+    out = list(primary)
+    for item in extra:
+        if item.id in seen:
+            continue
+        seen.add(item.id)
+        out.append(item)
+    return out
+
+
+def _result_rank_bucket(result: SearchResult, query: str) -> int:
+    name = (result.filename or "").lower()
+    path = f"{result.parent_path}\\{result.filepath}".lower()
+    needle = _rank_text(query).lower()
+    if not needle:
+        return 5
+    if name == needle:
+        return 0
+    if name.startswith(needle):
+        return 1
+    if needle in name:
+        return 3
+    if needle in path:
+        return 5
+    return 4
 
 
 def _row_to_result(row: sqlite3.Row) -> SearchResult:

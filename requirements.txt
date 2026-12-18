@@ -1,5 +1,7 @@
-PySide6>=6.6.0
-pypdf>=4.0.0
-pyinstaller>=6.0.0
-pytest>=8.0.0
-watchdog>=4.0.0
+# Pinned for reproducible Windows x64 release builds (Python 3.12.10).
+PySide6==6.12.1
+pypdf==7.3.1
+pyinstaller==6.22.3
+pytest==9.1.1
+watchdog==7.1.1
+cryptography==49.0.0

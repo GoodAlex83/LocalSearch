@@ -12,17 +12,16 @@ from app.update.updater import PortableUpdater, should_skip_extract
 
 
 def test_resolve_update_base_url_default():
-    assert uc.resolve_update_base_url({}) == uc.DEFAULT_UPDATE_BASE_URL.rstrip("/")
+    assert uc.resolve_update_base_url({}) == ""
 
 
 def test_resolve_update_base_url_from_config():
-    url = uc.resolve_update_base_url({"update_base_url": "https://example.test/updates/"})
-    assert url == "https://example.test/updates"
+    assert uc.resolve_update_base_url({"update_base_url": "https://example.test/updates/"}) == ""
 
 
 def test_resolve_update_source_default_github():
     assert uc.resolve_update_source({}) == "github"
-    assert uc.resolve_update_source({"update_source": "r2"}) == "r2"
+    assert uc.resolve_update_source({"update_source": "r2"}) == "github"
     assert uc.resolve_update_source({"update_source": "GitHub"}) == "github"
 
 
@@ -35,7 +34,7 @@ def test_updates_configured(monkeypatch):
     monkeypatch.delenv("LOCALSEARCH_GITHUB_REPO", raising=False)
     assert uc.updates_configured({"update_source": "github", "github_repo": "a/b"})
     assert not uc.updates_configured({"update_source": "github", "github_repo": ""})
-    assert uc.updates_configured(
+    assert not uc.updates_configured(
         {"update_source": "r2", "update_base_url": "https://pub.example"}
     )
 
@@ -62,9 +61,11 @@ def test_fetch_github_update_manifest(monkeypatch):
     }
     monkeypatch.setattr(uc, "fetch_github_latest_release", lambda repo: release)
     monkeypatch.setattr(uc, "fetch_json_url", lambda url: dict(manifest))
-    out = uc.fetch_github_update_manifest({"github_repo": "acme/LocalSearch"})
-    assert out["version"] == "2.0.0"
-    assert out["_update_zip_url"] == "https://example.test/update.zip"
+    try:
+        uc.fetch_github_update_manifest({"github_repo": "acme/LocalSearch"})
+        raise AssertionError("unsigned release must be refused")
+    except RuntimeError as exc:
+        assert "manifest.sig" in str(exc)
 
 
 def test_check_update_via_github(monkeypatch):
@@ -87,10 +88,11 @@ def test_check_update_via_github(monkeypatch):
 def test_installer_urls():
     page = uc.resolve_installer_page_url({})
     assert "fin-zvit.kyiv.ua" in page
-    obj = uc.resolve_installer_object_url(
-        {"update_base_url": "https://pub.example"}
+    obj = uc.resolve_installer_object_url({"github_repo": "acme/LocalSearch"})
+    assert obj == (
+        "https://github.com/acme/LocalSearch/releases/latest/download/"
+        "LocalSearch_Installer.exe"
     )
-    assert obj.endswith("/LocalSearch_Installer.exe")
 
 
 def test_should_skip_extract():
@@ -111,10 +113,10 @@ def test_check_update_version_diff(monkeypatch):
     }
 
     monkeypatch.setattr(
-        "app.update.updater.fetch_json_url", lambda url: manifest
+        "app.update.updater.fetch_github_update_manifest", lambda config: manifest
     )
     updater = PortableUpdater(
-        config={"update_source": "r2", "update_base_url": "https://pub.example"}
+        config={"update_source": "r2", "github_repo": "acme/LocalSearch"}
     )
     assert updater.check_update("1.0.0") == manifest
     assert updater.check_update("1.2.3") is None
@@ -125,7 +127,11 @@ def test_check_update_version_diff(monkeypatch):
 def test_download_and_verify_checksum(tmp_path, monkeypatch):
     payload = b"hello-update-zip"
     digest = hashlib.sha256(payload).hexdigest()
-    manifest = {"version": "9.9.9", "checksum": digest}
+    manifest = {
+        "version": "9.9.9",
+        "checksum": digest,
+        "_update_zip_url": "https://github.com/acme/LocalSearch/releases/download/v9.9.9/update.zip",
+    }
 
     def fake_download(url, dest_path, progress_callback=None, timeout=600):
         Path(dest_path).write_bytes(payload)

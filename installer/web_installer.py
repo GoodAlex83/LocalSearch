@@ -297,29 +297,16 @@ def _elevated_force_kill_localsearch() -> None:
 
 
 def _kill_app_processes(target_dir: str | None = None) -> None:
-    if sys.platform != "win32":
-        return
-    _stop_mft_helper_task()
-    for name in PROCESS_NAMES:
-        _run_hidden(["taskkill", "/F", "/T", "/IM", name])
-    # Dev launches (pythonw -m app.main) must not keep an old GUI after install.
-    ps = (
-        "Get-CimInstance Win32_Process -Filter \"name='python.exe' OR name='pythonw.exe'\" "
-        "| Where-Object { $_.CommandLine -match 'app\\.main|mft_service|mft-daemon' } "
-        "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-    )
-    _run_hidden(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
-    )
+    """Do not stop processes by image name or by a Python command line.
+
+    Another copy and unrelated Python programs must keep running. If this
+    install's executable is still open, ask the user to close it and retry.
+    """
     exe_path = os.path.join(target_dir or default_install_dir(), EXE_NAME)
     if _exe_is_locked(exe_path):
-        # Elevated helper (--mft-daemon) holds the image — UAC once to unlock.
-        _elevated_force_kill_localsearch()
-        if not _wait_exe_unlocked(exe_path, timeout_s=10.0):
-            raise PermissionError(
-                f"Не вдалося розблокувати {exe_path}. "
-                "Завершіть LocalSearch у Диспетчері завдань і повторіть."
-            )
+        raise PermissionError(
+            f"{exe_path} ще відкритий. Закрийте LocalSearch і повторіть встановлення."
+        )
 
 
 def _payload_search_dirs() -> list[Path]:
@@ -349,20 +336,70 @@ def _payload_search_dirs() -> list[Path]:
 
 
 def find_local_payload() -> tuple[Path, Path, dict[str, Any]] | None:
-    """Return (update.zip, version.json, manifest) if a local package exists."""
-    for d in _payload_search_dirs():
-        zip_p = d / "update.zip"
-        ver_p = d / "version.json"
-        if not zip_p.is_file() or not ver_p.is_file():
-            continue
-        try:
-            with open(ver_p, encoding="utf-8") as f:
-                manifest = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            continue
-        if isinstance(manifest, dict) and manifest.get("version"):
-            return zip_p.resolve(), ver_p.resolve(), manifest
-    return None
+    """Import a previously downloaded GitHub release only when the directory is explicit.
+
+    A zip sitting in Downloads or next to the installer is ignored. The caller must
+    still verify manifest.sig before extracting.
+    """
+    explicit = (os.environ.get("LOCALSEARCH_PAYLOAD_DIR") or "").strip()
+    if not explicit:
+        return None
+    folder = Path(explicit).expanduser()
+    zip_p = folder / "update.zip"
+    man_p = folder / "manifest.json"
+    sig_p = folder / "manifest.sig"
+    if not zip_p.is_file() or not man_p.is_file() or not sig_p.is_file():
+        return None
+    try:
+        manifest = json.loads(man_p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    manifest["_manifest_sig"] = sig_p.read_text(encoding="utf-8").strip()
+    manifest["_local_zip"] = str(zip_p.resolve())
+    return zip_p.resolve(), man_p.resolve(), manifest
+
+
+def _accept_install_dir(target_dir: str) -> Path:
+    """Empty directory or an existing LocalSearch install. Reject everything else first."""
+    from app.install.ownership import (
+        InstallTargetError,
+        canonicalize,
+        forbidden_reason,
+        is_known_product,
+    )
+
+    root = canonicalize(target_dir)
+    reason = forbidden_reason(root)
+    if reason:
+        raise InstallTargetError(f"Встановлення заборонено: {reason}.")
+    if root.exists() and is_known_product(root):
+        return root
+    if root.exists() and any(root.iterdir()):
+        suggestion = root / APP_NAME
+        raise InstallTargetError(
+            "Папка не порожня і не є встановленням LocalSearch. "
+            f"Оберіть окрему підпапку: {suggestion}",
+            suggestion=str(suggestion),
+        )
+    return root
+
+
+def _verify_zip_against_manifest(zip_path: Path, manifest: dict) -> None:
+    from app.update.hashing import sha256_file
+
+    full = manifest.get("full") if isinstance(manifest.get("full"), dict) else {}
+    expected = str((full or {}).get("sha256") or manifest.get("checksum") or "").strip().lower()
+    if len(expected) != 64:
+        raise RuntimeError("У маніфесті немає SHA-256 пакета update.zip")
+    actual_size = zip_path.stat().st_size
+    declared = (full or {}).get("size")
+    if declared is not None and int(declared) > 0 and actual_size != int(declared):
+        raise RuntimeError(f"Розмір ZIP {actual_size} не збігається з маніфестом ({declared})")
+    digest = sha256_file(zip_path)
+    if digest.lower() != expected:
+        raise RuntimeError("SHA-256 пакета не збігається з підписаним маніфестом")
 
 
 def download_and_install(
@@ -374,145 +411,121 @@ def download_and_install(
     on_status: StatusCb | None = None,
     on_progress: ProgressCb | None = None,
 ) -> tuple[bool, str]:
-    """Install from local update.zip if present, else from R2. Returns (ok, message)."""
+    """Install a signed GitHub Release. Returns (ok, message)."""
+    from app.update.manifest import ManifestError, verify_signed_manifest
+    from app.update.safe_zip import extract_zip_safe
+    from app.update.update_channel import fetch_github_update_manifest
+
     status = on_status or _noop_status
     progress = on_progress or _noop_progress
 
-    base = resolve_update_base_url() or DEFAULT_UPDATE_BASE_URL
-    local_payload = find_local_payload()
-    if local_payload is None and not base:
-        msg = (
-            "Немає локального update.zip/version.json і не задано update_base_url. "
-            "Увімкніть Public Development URL для bucket localsearch-updates "
-            "або покладіть update.zip поруч з інсталятором."
-        )
+    try:
+        root = _accept_install_dir(target_dir)
+    except Exception as exc:  # noqa: BLE001
+        status(str(exc))
+        return False, str(exc)
+
+    try:
+        local_payload = find_local_payload()
+        if local_payload is not None:
+            zip_src, _man_src, raw_manifest = local_payload
+            status("Джерело: явний локальний пакет GitHub")
+            try:
+                manifest = verify_signed_manifest(
+                    raw_manifest,
+                    signature_b64=str(raw_manifest.get("_manifest_sig") or ""),
+                    expected_repository="GoodAlex83/LocalSearch",
+                )
+            except ManifestError as exc:
+                raise RuntimeError(f"Локальний пакет відхилено: {exc}") from exc
+            manifest["_local_zip"] = str(zip_src)
+        else:
+            status("Джерело: GitHub Releases")
+            progress(5)
+            manifest = fetch_github_update_manifest()
+        progress(15)
+    except Exception as exc:  # noqa: BLE001
+        msg = f"Пакет не прийнято: {exc}"
         status(msg)
         return False, msg
 
-    os.makedirs(target_dir, exist_ok=True)
-    data_dir = os.path.join(target_dir, "data")
-    os.makedirs(data_dir, exist_ok=True)
-    zip_path = os.path.join(target_dir, "temp_install.zip")
+    import tempfile
 
+    tmp_dir = Path(tempfile.mkdtemp(prefix="localsearch-install-"))
+    zip_path = tmp_dir / "update.zip"
     try:
-        status("Зупинка процесів LocalSearch (якщо helper elevated — буде запит UAC)…")
-        _kill_app_processes(target_dir)
-        progress(3)
-
-        if local_payload is not None:
-            zip_src, _ver_src, manifest = local_payload
-            status(f"Джерело: локальний пакет ({manifest.get('version')})")
-            progress(5)
-            status("Копіювання локального update.zip…")
-            shutil.copy2(zip_src, zip_path)
-            progress(55)
+        if manifest.get("_local_zip"):
+            shutil.copy2(manifest["_local_zip"], zip_path)
         else:
-            status(f"Джерело: {base}")
-            progress(5)
-            status("Завантаження version.json…")
-            manifest = fetch_json_url(update_object_url(base, "version.json"))
-            progress(15)
+            url = str(manifest.get("_update_zip_url") or "").strip()
+            if not url:
+                raise RuntimeError("У релізі немає update.zip")
             status("Завантаження update.zip…")
 
             def on_dl(done: int, total: int) -> None:
                 if total > 0:
-                    frac = min(1.0, done / float(total))
-                    progress(15 + int(frac * 40))
+                    progress(15 + int(40 * min(1.0, done / float(total))))
                 else:
-                    # Unknown size — nudge bar by megabytes downloaded.
                     progress(min(54, 15 + max(0, done // (2 * 1024 * 1024))))
 
-            download_http_file(
-                update_object_url(base, "update.zip"),
-                zip_path,
-                progress_callback=on_dl,
-            )
-            progress(55)
+            download_http_file(url, str(zip_path), progress_callback=on_dl)
+        _verify_zip_against_manifest(zip_path, manifest)
+        progress(55)
+        staging = tmp_dir / "staging"
+        status("Перевірка архіву…")
+        extracted_members = extract_zip_safe(
+            zip_path,
+            staging,
+            skip_predicate=lambda rel: rel.lower().startswith(("data/", "logs/"))
+            or rel.lower().rsplit("/", 1)[-1] == "config.json",
+        )
+        if not (staging / EXE_NAME).is_file() and not any(
+            p.name == EXE_NAME for p in staging.rglob(EXE_NAME)
+        ):
+            raise RuntimeError("У пакеті немає LocalSearch.exe")
+        progress(70)
 
-        version_path = os.path.join(target_dir, "version.json")
-        with open(version_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2, ensure_ascii=False)
-
-        status("Розпакування…")
-        with zipfile.ZipFile(zip_path, "r") as zip_ref:
-            members = zip_ref.namelist()
-            total_members = max(1, len(members))
-            for idx, item in enumerate(members):
-                lower = item.replace("\\", "/").lower()
-                base_name = lower.rsplit("/", 1)[-1]
-                if base_name == "config.json" and os.path.isfile(
-                    os.path.join(target_dir, "config.json")
-                ):
-                    continue
-                if lower.startswith("data/") or lower.startswith("logs/"):
-                    continue
-                zip_ref.extract(item, target_dir)
-                if idx % 25 == 0 or idx + 1 == total_members:
-                    progress(55 + int(25 * (idx + 1) / total_members))
-        try:
-            os.remove(zip_path)
-        except OSError:
-            pass
+        status("Зупинка процесів LocalSearch…")
+        _kill_app_processes(str(root))
+        progress(75)
+        root.mkdir(parents=True, exist_ok=True)
+        for rel in extracted_members:
+            src = staging / rel
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
         progress(80)
 
         version = str(manifest.get("version") or "1.0.0")
-        cfg_base = base or DEFAULT_UPDATE_BASE_URL
-        cfg_path = os.path.join(target_dir, "config.json")
-        if os.path.isfile(cfg_path):
-            try:
-                with open(cfg_path, encoding="utf-8") as f:
-                    existing = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                existing = {}
-            existing.update(
-                {
-                    "version": version,
-                    "update_base_url": cfg_base,
-                    "update_channel": "https",
-                    "installer_download_url": existing.get(
-                        "installer_download_url"
-                    )
-                    or DEFAULT_INSTALLER_PAGE_URL,
-                }
-            )
-            if not existing.get("database_path"):
-                existing["database_path"] = os.path.join(
-                    target_dir, "data", "file_cache.db"
-                )
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(existing, f, indent=2, ensure_ascii=False)
-        else:
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    build_client_config(version, target_dir),
-                    f,
-                    indent=2,
-                    ensure_ascii=False,
-                )
+        from app.install.layout import prepare_client_config
+        from app.install.ownership import write_install_marker, write_inventory
 
-        shortcut_path = None
+        prepare_client_config(version, str(root))
+        write_inventory(root, extracted_members)
+        write_install_marker(root, version=version)
+        target_dir = str(root)
+
         exe_path = os.path.join(target_dir, EXE_NAME)
-        if add_desktop_shortcut and os.path.isfile(exe_path):
-            status("Створення ярлика…")
-            shortcut_path = create_desktop_shortcut(exe_path, target_dir)
-
-        save_install_record(target_dir, shortcut_path, version)
         progress(90)
 
-        # Re-enable NTFS helper task if it existed (disabled during unlock).
-        if sys.platform == "win32":
-            _run_hidden(
-                ["schtasks", "/Change", "/TN", "LocalSearchMftHelper", "/ENABLE"]
-            )
-            _run_hidden(["schtasks", "/Run", "/TN", "LocalSearchMftHelper"])
-
+        # NTFS helper stays as the user left it. Enable/run only from Settings.
+        started = False
         if start_app and os.path.isfile(exe_path):
             status("Запуск LocalSearch…")
-            _popen_gui([exe_path], cwd=target_dir)
+            proc = _popen_gui([exe_path], cwd=target_dir)
+            started = proc is not None and getattr(proc, "poll", lambda: None)() is None
         agent = os.path.join(target_dir, AGENT_EXE)
         if start_agent and os.path.isfile(agent):
             status("Запуск фонового агента…")
             _popen_gui([agent], cwd=target_dir)
+
+        # Shortcuts and install record only after a confirmed process start.
+        shortcut_path = None
+        if started or not start_app:
+            if add_desktop_shortcut and os.path.isfile(exe_path):
+                status("Створення ярлика…")
+                shortcut_path = create_desktop_shortcut(exe_path, target_dir)
+            save_install_record(target_dir, shortcut_path, version)
 
         progress(100)
         msg = f"Встановлено у {target_dir} (v{version})"
@@ -522,6 +535,41 @@ def download_and_install(
         msg = f"Помилка встановлення: {exc}"
         status(msg)
         return False, msg
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _clear_autostart_if_ours(install_dir: str) -> str | None:
+    """Remove the Run value only when it points at this install. Returns an error string."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
+        )
+    except OSError:
+        return None
+    try:
+        try:
+            current, _ = winreg.QueryValueEx(key, "LocalSearchAgent")
+        except (FileNotFoundError, AttributeError, TypeError, OSError):
+            return None
+        if os.path.normcase(install_dir) not in os.path.normcase(str(current)):
+            return None
+        winreg.DeleteValue(key, "LocalSearchAgent")
+        return None
+    except OSError as exc:
+        return f"Не вдалося змінити автозапуск: {exc}"
+    finally:
+        try:
+            winreg.CloseKey(key)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def uninstall(
@@ -532,7 +580,15 @@ def uninstall(
     on_status: StatusCb | None = None,
     on_progress: ProgressCb | None = None,
 ) -> tuple[bool, str]:
-    """Remove installed binaries. Returns (ok, message)."""
+    """Remove owned LocalSearch files. Foreign files in the folder stay put."""
+    from app.install.layout import profile_dir
+    from app.install.ownership import (
+        InstallTargetError,
+        delete_planned,
+        removal_plan,
+        validate_product_dir,
+    )
+
     status = on_status or _noop_status
     progress = on_progress or _noop_progress
 
@@ -542,8 +598,6 @@ def uninstall(
         target = os.path.abspath(os.path.expandvars(install_dir))
         if record and os.path.abspath(record.get("install_dir", "")) == target:
             shortcut = record.get("desktop_shortcut")
-        elif os.path.isfile(desktop_shortcut_path()):
-            shortcut = desktop_shortcut_path()
     elif record:
         target = record.get("install_dir", "")
         shortcut = record.get("desktop_shortcut")
@@ -552,79 +606,73 @@ def uninstall(
         status(msg)
         return False, msg
 
-    if not target or not os.path.isdir(target):
-        msg = f"Папка не існує: {target}"
-        status(msg)
-        return False, msg
+    try:
+        root = validate_product_dir(target)
+    except InstallTargetError as exc:
+        status(str(exc))
+        return False, str(exc)
 
     if confirm:
-        # CLI path uses confirm=False after explicit prompts; GUI passes confirm=False
-        # after messagebox. Keep parameter for safety.
         pass
 
-    status(f"Видалення з {target}…")
+    status(f"Видалення з {root}…")
     progress(10)
-    _kill_app_processes(target)
+    _kill_app_processes(str(root))
     progress(25)
 
-    try:
-        try:
-            import winreg
+    errors: list[str] = []
+    autostart_error = _clear_autostart_if_ours(str(root))
+    if autostart_error:
+        errors.append(autostart_error)
 
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0,
-                winreg.KEY_SET_VALUE,
-            )
-            try:
-                winreg.DeleteValue(key, "LocalSearchAgent")
-            except FileNotFoundError:
-                pass
-            winreg.CloseKey(key)
-        except Exception:
-            pass
-
-        if shortcut and os.path.isfile(shortcut):
+    if shortcut and os.path.basename(shortcut).lower() == SHORTCUT_NAME.lower():
+        if os.path.isfile(shortcut):
             try:
                 os.remove(shortcut)
-            except OSError:
-                pass
-        progress(40)
+            except OSError as exc:
+                errors.append(f"Ярлик не видалено: {exc}")
+    progress(40)
 
-        keep_names: set[str] = set()
-        if not wipe_data:
-            keep_names = {"data", "logs", "config.json", "version.json"}
+    profile = None
+    database_path = None
+    try:
+        profile = profile_dir()
+        cfg_path = profile / "config.json"
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                database_path = cfg.get("database_path")
+    except (OSError, json.JSONDecodeError):
+        profile = None
 
-        for entry in os.listdir(target):
-            if entry in keep_names:
-                continue
-            full = os.path.join(target, entry)
-            if os.path.isdir(full):
-                shutil.rmtree(full, ignore_errors=True)
-            else:
-                try:
-                    os.remove(full)
-                except OSError:
-                    pass
-        progress(80)
+    planned, notes = removal_plan(
+        root,
+        wipe_data=wipe_data,
+        profile=profile,
+        database_path=str(database_path) if database_path else None,
+    )
+    errors.extend(delete_planned(planned))
+    progress(80)
 
-        if wipe_data:
-            shutil.rmtree(target, ignore_errors=True)
-
+    if record and os.path.abspath(record.get("install_dir", "")) == str(root):
         try:
             os.remove(install_record_path())
-        except OSError:
-            pass
+        except OSError as exc:
+            errors.append(f"Запис встановлення не видалено: {exc}")
 
-        progress(100)
-        msg = "Видалення завершено."
-        status(msg)
-        return True, msg
-    except Exception as exc:  # noqa: BLE001
-        msg = f"Помилка видалення: {exc}"
+    progress(100)
+    detail = " ".join(notes)
+    if errors:
+        msg = "Видалення не завершено повністю:\n" + "\n".join(errors)
+        if detail:
+            msg = f"{msg}\n{detail}"
         status(msg)
         return False, msg
+    msg = "Видалення завершено."
+    if detail:
+        msg = f"{msg} {detail}"
+    status(msg)
+    return True, msg
 
 
 # ---------------------------------------------------------------------------

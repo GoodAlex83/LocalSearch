@@ -8,10 +8,16 @@ import pytest
 
 from app.indexer.ntfs_mft import filetime_to_unix, parse_usn_enum_buffer
 from app.indexer.ntfs_usn import (
+    FILE_ATTRIBUTE_DIRECTORY,
     USN_REASON_DATA_OVERWRITE,
     USN_REASON_FILE_CREATE,
     USN_REASON_FILE_DELETE,
+    USN_REASON_RENAME_OLD_NAME,
+    UsnChange,
+    UsnJournalState,
+    collect_changed_paths,
     parse_usn_records,
+    path_from_parent_frn,
 )
 
 
@@ -142,6 +148,81 @@ def test_parse_empty_buffers() -> None:
     assert parse_usn_records(b"\x00" * 7) == []
     nxt, recs = parse_usn_enum_buffer(b"\x00" * 4)
     assert nxt == 0 and recs == []
+
+
+def test_rename_old_recovers_path_from_parent_frn(monkeypatch) -> None:
+    state = UsnJournalState(letter="D", journal_id=1, next_usn=10)
+    change = UsnChange(
+        usn=11,
+        frn=0x99,
+        parent_frn=0x5,
+        filename="old.txt",
+        reason=USN_REASON_RENAME_OLD_NAME,
+        attributes=0,
+        timestamp_unix=0,
+        is_dir=False,
+        is_create=False,
+        is_delete=False,
+        is_rename_old=True,
+        is_rename_new=False,
+        is_data_change=False,
+    )
+
+    def fake_read(st, wait_ms=0):
+        return st, [change]
+
+    monkeypatch.setattr("app.indexer.ntfs_usn.read_journal_changes", fake_read)
+    new_state, upsert, deleted, rescan = collect_changed_paths(
+        state,
+        [r"D:\Docs"],
+        resolve=lambda letter, frn: None,
+        from_parent=lambda letter, parent, name: rf"D:\Docs\{name}",
+    )
+    assert deleted == [r"D:\Docs\old.txt"]
+    assert upsert == []
+    assert rescan == []
+    assert new_state is state
+
+
+def test_directory_change_marks_the_matching_root(monkeypatch) -> None:
+    state = UsnJournalState(letter="D", journal_id=1, next_usn=10)
+    change = UsnChange(
+        usn=12,
+        frn=0x50,
+        parent_frn=0x5,
+        filename="subdir",
+        reason=USN_REASON_FILE_CREATE,
+        attributes=FILE_ATTRIBUTE_DIRECTORY,
+        timestamp_unix=0,
+        is_dir=True,
+        is_create=True,
+        is_delete=False,
+        is_rename_old=False,
+        is_rename_new=False,
+        is_data_change=False,
+    )
+
+    monkeypatch.setattr(
+        "app.indexer.ntfs_usn.read_journal_changes",
+        lambda st, wait_ms=0: (st, [change]),
+    )
+    _state, upsert, deleted, rescan = collect_changed_paths(
+        state,
+        [r"D:\Docs", r"D:\Docs\deep"],
+        resolve=lambda letter, frn: r"D:\Docs\deep\subdir",
+        from_parent=lambda *_a: None,
+    )
+    assert upsert == [r"D:\Docs\deep\subdir"]
+    assert deleted == []
+    assert rescan == [r"D:\Docs\deep"]
+
+
+def test_path_from_parent_frn_joins_name(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.indexer.ntfs_usn.resolve_path_by_frn",
+        lambda letter, frn: r"D:\Docs",
+    )
+    assert path_from_parent_frn("D", 5, "a.txt") == r"D:\Docs\a.txt"
 
 
 @pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows only")

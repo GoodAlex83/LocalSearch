@@ -70,6 +70,8 @@ class SearchRunnable(QRunnable):
         signals: SearchWorkerSignals,
         *,
         fast_only: bool = False,
+        min_chars: int = 3,
+        path_prefix: str | None = None,
     ) -> None:
         super().__init__()
         self.db_path = db_path
@@ -82,11 +84,13 @@ class SearchRunnable(QRunnable):
         self.query_id = query_id
         self.signals = signals
         self.fast_only = fast_only
+        self.min_chars = max(1, int(min_chars))
+        self.path_prefix = path_prefix
 
     def run(self) -> None:
         try:
             with db.db_connection(self.db_path, readonly=True) as conn:
-                engine = SearchEngine(conn)
+                engine = SearchEngine(conn, min_chars=self.min_chars)
                 if self.fast_only:
                     page = engine.search_filename_fast(
                         self.query,
@@ -102,6 +106,8 @@ class SearchRunnable(QRunnable):
                     limit=self.limit + 1,
                     offset=self.offset,
                     include_similar=self.reset and self.mode != SearchMode.CONTENT,
+                    min_chars=self.min_chars,
+                    path_prefix=self.path_prefix,
                 )
             has_more = len(page.results) > self.limit
             trimmed = SearchPage(
@@ -114,6 +120,13 @@ class SearchRunnable(QRunnable):
             self.signals.error.emit(str(exc), self.query_id)
 
 
+def _window_version(config) -> str:
+    from app import __version__ as pkg_version
+    from app.update.session import installed_display_version
+
+    return installed_display_version(pkg_version, getattr(config, "version", None))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig | None = None) -> None:
         super().__init__()
@@ -121,9 +134,7 @@ class MainWindow(QMainWindow):
         self.db_path = self.config.resolved_database_path()
         db.ensure_db(self.db_path)
 
-        from app import __version__ as pkg_version
-
-        ver = (getattr(self.config, "version", None) or pkg_version or "").strip()
+        ver = _window_version(self.config)
         self.setWindowTitle(f"LocalSearch v{ver}" if ver else "LocalSearch")
         self.resize(960, 640)
         self.setMinimumSize(640, 480)
@@ -138,6 +149,8 @@ class MainWindow(QMainWindow):
         self._offset = 0
         self._last_query: tuple[str, SearchMode, str] | None = None
         self._has_more = False
+        self._loading_more = False
+        self._folder_scope: str | None = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -157,8 +170,12 @@ class MainWindow(QMainWindow):
         brand_row.addStretch(1)
         layout.addLayout(brand_row)
 
-        self.search = SearchWidget(debounce_ms=self.config.search_debounce_ms)
+        self.search = SearchWidget(
+            debounce_ms=self.config.search_debounce_ms,
+            min_chars=max(1, int(getattr(self.config, "search_min_chars", 3))),
+        )
         self.search.query_changed.connect(self._on_query)
+        self.search.text_edited.connect(self._on_typing)
         self.search.settings_requested.connect(self.open_settings)
         self.search.reindex_requested.connect(self.start_reindex)
         self.search.updates_requested.connect(
@@ -167,6 +184,24 @@ class MainWindow(QMainWindow):
         self.search.theme_toggle_requested.connect(self.toggle_dark_light)
         layout.addWidget(self.search)
 
+        scope_row = QHBoxLayout()
+        self.scope_label = QLabel("")
+        self.scope_label.setObjectName("hintLabel")
+        self.scope_label.setVisible(False)
+        self.btn_clear_scope = QPushButton("Скинути обмеження")
+        self.btn_clear_scope.setObjectName("ghostButton")
+        self.btn_clear_scope.setVisible(False)
+        self.btn_clear_scope.clicked.connect(self._clear_folder_scope)
+        self.btn_arke_folder = QPushButton("Папка Arke")
+        self.btn_arke_folder.setObjectName("ghostButton")
+        self.btn_arke_folder.setToolTip("Обмежити пошук поточною папкою Arke")
+        self.btn_arke_folder.setVisible(bool(getattr(self.config, "arke_folder_search", False)))
+        self.btn_arke_folder.clicked.connect(self._apply_arke_folder_scope)
+        scope_row.addWidget(self.scope_label, 1)
+        scope_row.addWidget(self.btn_arke_folder)
+        scope_row.addWidget(self.btn_clear_scope)
+        layout.addLayout(scope_row)
+
         self.results = ResultsWidget()
         self.results.operator_chosen.connect(self.search.insert_operator)
         self.results.open_requested.connect(self._open_result)
@@ -174,6 +209,7 @@ class MainWindow(QMainWindow):
         self.results.copy_path_requested.connect(self._copy_path)
         self.results.copy_name_requested.connect(self._copy_name)
         self.results.load_more_requested.connect(self._load_more)
+        self.results.arke_reveal_requested.connect(self._reveal_in_arke)
 
         self.preview_pane = PreviewPaneWidget()
         self.preview_pane.open_requested.connect(self._open_result)
@@ -454,6 +490,17 @@ class MainWindow(QMainWindow):
             self, self.db_path, suggested, on_success=on_ok, on_failure=on_fail
         )
 
+    def _on_typing(self, text: str) -> None:
+        """Drop in-flight results as soon as the field changes, before debounce."""
+        self._query_id += 1
+        min_chars = max(1, int(getattr(self.config, "search_min_chars", 3)))
+        if len(text.strip()) < min_chars:
+            self._offset = 0
+            self._last_query = None
+            self.results.clear_results()
+            self.search.set_result_count(0)
+            self.preview_pane.show_result(None, self.db_path)
+
     def _on_query(self, text: str, mode: SearchMode, doc_type: str) -> None:
         self._offset = 0
         self._last_query = (text, mode, doc_type)
@@ -471,10 +518,12 @@ class MainWindow(QMainWindow):
             return
         text, mode, doc_type = self._last_query
         limit = self.config.search_limit
+        min_chars = max(1, int(getattr(self.config, "search_min_chars", 3)))
         self._query_id += 1
         qid = self._query_id
         if reset:
             self._full_for_query = None
+            self._loading_more = False
         # Progressive: quick filename hits first for EVERYWHERE on a fresh query.
         if reset and mode == SearchMode.EVERYWHERE and self._offset == 0:
             fast = SearchRunnable(
@@ -488,6 +537,8 @@ class MainWindow(QMainWindow):
                 query_id=qid,
                 signals=self._search_signals,
                 fast_only=True,
+                min_chars=min_chars,
+                path_prefix=self._folder_scope,
             )
             self._thread_pool.start(fast)
         runnable = SearchRunnable(
@@ -500,6 +551,8 @@ class MainWindow(QMainWindow):
             reset=reset,
             query_id=qid,
             signals=self._search_signals,
+            min_chars=min_chars,
+            path_prefix=self._folder_scope,
         )
         self._thread_pool.start(runnable)
 
@@ -535,10 +588,13 @@ class MainWindow(QMainWindow):
             )
             first = primary[0] if primary else (similar[0] if similar else None)
             self.preview_pane.show_result(first, self.db_path, query=query)
+            self._offset = len(primary)
         else:
             self.results.append_results(primary, has_more=has_more)
             self.search.set_result_count(self.results.result_count(), has_more=has_more)
+            self._offset += len(primary)
         self._has_more = has_more
+        self._loading_more = False
 
     def _on_selection_changed(self, result: SearchResult | None) -> None:
         query = self._last_query[0] if self._last_query else ""
@@ -547,10 +603,13 @@ class MainWindow(QMainWindow):
     def _on_search_error(self, err: str, query_id: int) -> None:
         if query_id != self._query_id:
             return
+        self._loading_more = False
         logger.warning("Search query %d failed: %s", query_id, err)
 
     def _load_more(self) -> None:
-        self._offset += self.config.search_limit
+        if getattr(self, "_loading_more", False) or not self._has_more:
+            return
+        self._loading_more = True
         self._run_search(reset=False)
 
     def _open_selected(self) -> None:
@@ -583,10 +642,107 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Помилка", str(exc))
 
     def _reveal_result(self, result: SearchResult) -> None:
+        from app.utils.file_manager import reveal_location
+
         try:
-            reveal_in_explorer(result.filepath)
+            outcome = reveal_location(
+                result.filepath,
+                mode=getattr(self.config, "reveal_with", "windows"),
+                arke_exe=getattr(self.config, "arke_exe", ""),
+                new_tab=bool(getattr(self.config, "arke_new_tab", False)),
+            )
         except OSError as exc:
             QMessageBox.critical(self, "Помилка", str(exc))
+            return
+        if outcome.offer_windows:
+            reply = QMessageBox.question(
+                self,
+                "Розташування",
+                f"{outcome.message}\nВідкрити через Windows?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                reveal_in_explorer(result.filepath)
+        elif outcome.message:
+            self.status_label.setText(outcome.message)
+
+    def _reveal_in_arke(self, result: SearchResult) -> None:
+        from app.utils.file_manager import reveal_location
+
+        outcome = reveal_location(
+            result.filepath,
+            mode="arke",
+            arke_exe=getattr(self.config, "arke_exe", ""),
+            new_tab=bool(getattr(self.config, "arke_new_tab", False)),
+        )
+        if outcome.offer_windows:
+            reply = QMessageBox.question(
+                self,
+                "Arke",
+                f"{outcome.message}\nВідкрити через Windows?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                reveal_in_explorer(result.filepath)
+        elif outcome.message:
+            self.status_label.setText(outcome.message)
+
+    def _set_folder_scope(self, path: str | None) -> None:
+        self._folder_scope = path or None
+        if self._folder_scope:
+            self.scope_label.setText(f"Пошук у папці: {self._folder_scope}")
+            self.scope_label.setVisible(True)
+            self.btn_clear_scope.setVisible(True)
+        else:
+            self.scope_label.clear()
+            self.scope_label.setVisible(False)
+            self.btn_clear_scope.setVisible(False)
+
+    def _clear_folder_scope(self) -> None:
+        self._set_folder_scope(None)
+        if self._last_query:
+            self._offset = 0
+            self._run_search(reset=True)
+
+    def _apply_arke_folder_scope(self) -> None:
+        from app.utils.file_manager import arke_search_folder
+
+        folder = arke_search_folder(
+            enabled=True,
+            arke_exe=getattr(self.config, "arke_exe", ""),
+        )
+        if not folder:
+            QMessageBox.information(
+                self,
+                "Папка Arke",
+                "Активну папку Arke не знайдено. Відкрийте папку в Arke і повторіть.",
+            )
+            return
+        with db.db_connection(self.db_path, readonly=True) as conn:
+            roots = [r.path for r in db.list_scan_roots(conn, enabled_only=True)]
+        from app.indexer.indexer import _path_under_root
+
+        covered = any(_path_under_root(folder, root) for root in roots)
+        if not covered:
+            reply = QMessageBox.question(
+                self,
+                "Папка Arke",
+                f"Папку ще не індексовано:\n{folder}\nДодати як корінь сканування?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                with db.db_connection(self.db_path) as conn:
+                    db.add_scan_root(conn, folder)
+                QMessageBox.information(
+                    self,
+                    "Папка Arke",
+                    "Корінь додано. Запустіть оновлення індексу, коли будете готові.",
+                )
+            return
+        self._set_folder_scope(folder)
+        if self._last_query:
+            self._offset = 0
+            self._run_search(reset=True)
 
     def _copy_path(self, result: SearchResult) -> None:
         copy_text_to_clipboard_qt(result.filepath)
@@ -657,11 +813,14 @@ class MainWindow(QMainWindow):
     def _on_config_changed(self) -> None:
         self.config = load_config()
         self.db_path = self.config.resolved_database_path()
-        from app import __version__ as pkg_version
-
-        ver = (getattr(self.config, "version", None) or pkg_version or "").strip()
+        ver = _window_version(self.config)
         self.setWindowTitle(f"LocalSearch v{ver}" if ver else "LocalSearch")
         self.search.set_debounce(self.config.search_debounce_ms)
+        self.search.set_min_chars(max(1, int(getattr(self.config, "search_min_chars", 3))))
+        if hasattr(self, "btn_arke_folder"):
+            self.btn_arke_folder.setVisible(
+                bool(getattr(self.config, "arke_folder_search", False))
+            )
         self.apply_theme()
         hours = max(1, int(getattr(self.config, "update_check_interval_hours", 6) or 6))
         if hasattr(self, "_update_timer"):
@@ -824,7 +983,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Оновлення",
-                f"Встановлена актуальна версія ({self.config.version or '?'}).",
+                f"Встановлена актуальна версія ({_window_version(self.config) or '?'}).",
             )
 
         def on_error(msg: str) -> None:

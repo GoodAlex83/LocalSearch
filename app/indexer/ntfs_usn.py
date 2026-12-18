@@ -327,49 +327,91 @@ def resolve_path_by_frn(letter: str, frn: int) -> str | None:
         kernel32.CloseHandle(vol)
 
 
+def path_from_parent_frn(letter: str, parent_frn: int, filename: str) -> str | None:
+    """Rebuild a path when the file FRN is gone but the parent folder still resolves."""
+    if not filename:
+        return None
+    parent = resolve_path_by_frn(letter, parent_frn)
+    if not parent:
+        return None
+    return str(Path(parent) / filename)
+
+
 def collect_changed_paths(
     state: UsnJournalState,
     scan_roots: list[str],
     *,
     wait_ms: int = 0,
-) -> tuple[UsnJournalState, list[str], list[str]]:
-    """Return (new_state, paths_to_upsert_or_stat, paths_likely_deleted_names).
+    resolve=resolve_path_by_frn,
+    from_parent=path_from_parent_frn,
+) -> tuple[UsnJournalState, list[str], list[str], list[str]]:
+    """Return (new_state, upsert, deleted, roots_needing_rescan).
 
-    Deleted/renamed-old may only have filenames; prefer FRN resolution for others.
-    Paths are filtered to scan_roots.
+    Deleted/renamed-old may only have filenames; recover via parent FRN when possible.
+    Directory changes mark the deepest matching scan root for a later walk.
     """
+    from app.indexer.indexer import _path_under_root
+
     new_state, changes = read_journal_changes(state, wait_ms=wait_ms)
     if not changes:
-        return new_state, [], []
+        return new_state, [], [], []
 
     roots = [str(Path(r)) for r in scan_roots]
     letter = state.letter
     upsert: list[str] = []
     deleted: list[str] = []
+    rescan_roots: list[str] = []
     seen_up: set[str] = set()
     seen_del: set[str] = set()
+    seen_rescan: set[str] = set()
 
     def under_roots(path: str) -> bool:
-        pn = path
+        return any(_path_under_root(path, root) for root in roots)
+
+    def deepest_root(path: str) -> str | None:
+        best = None
+        best_len = -1
         for root in roots:
-            rn = root
-            if pn.lower() == rn.lower() or pn.lower().startswith(
-                rn.rstrip("\\/").lower() + "\\"
-            ):
-                return True
-        return False
+            if not _path_under_root(path, root):
+                continue
+            length = len(Path(root).as_posix().rstrip("/"))
+            if length > best_len:
+                best = root
+                best_len = length
+        return best
+
+    def mark_rescan(path: str) -> None:
+        root = deepest_root(path)
+        if root and root not in seen_rescan:
+            seen_rescan.add(root)
+            rescan_roots.append(root)
 
     for ch in changes:
+        path = resolve(letter, ch.frn)
+        if path is None and (ch.is_delete or ch.is_rename_old or ch.is_dir):
+            path = from_parent(letter, ch.parent_frn, ch.filename)
         if ch.is_dir:
+            if path and under_roots(path):
+                if ch.is_delete or ch.is_rename_old:
+                    if path not in seen_del:
+                        deleted.append(path)
+                        seen_del.add(path)
+                elif path not in seen_up:
+                    upsert.append(path)
+                    seen_up.add(path)
+                mark_rescan(path)
+            elif ch.filename:
+                # Directory moved away from a resolvable FRN — ask each covered root.
+                for root in roots:
+                    if root not in seen_rescan:
+                        seen_rescan.add(root)
+                        rescan_roots.append(root)
             continue
         if ch.is_delete or ch.is_rename_old:
-            # Best-effort: resolve may fail after delete
-            path = resolve_path_by_frn(letter, ch.frn)
             if path and under_roots(path) and path not in seen_del:
                 deleted.append(path)
                 seen_del.add(path)
             continue
-        path = resolve_path_by_frn(letter, ch.frn)
         if path is None:
             continue
         if not under_roots(path):
@@ -378,7 +420,7 @@ def collect_changed_paths(
             upsert.append(path)
             seen_up.add(path)
 
-    return new_state, upsert, deleted
+    return new_state, upsert, deleted, rescan_roots
 
 
 def start_journal_for_root(root: str | Path) -> UsnJournalState | None:

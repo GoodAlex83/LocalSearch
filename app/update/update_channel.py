@@ -46,16 +46,8 @@ def normalize_base_url(url: str) -> str:
 
 
 def resolve_update_source(config: Optional[dict] = None) -> str:
-    """Return 'github' or 'r2'. Default is GitHub Releases."""
-    cfg = dict(config or {})
-    raw = str(cfg.get("update_source") or "").strip().lower()
-    if raw in ("github", "gh", "release", "releases"):
-        return "github"
-    if raw in ("r2", "cloudflare"):
-        return "r2"
-    env = os.environ.get("LOCALSEARCH_UPDATE_SOURCE", "").strip().lower()
-    if env in ("github", "r2"):
-        return env
+    """GitHub Releases is the only channel. Old r2/cloudflare values migrate to github."""
+    del config
     return "github"
 
 
@@ -72,18 +64,9 @@ def resolve_github_repo(config: Optional[dict] = None) -> str:
 
 
 def resolve_update_base_url(config: Optional[dict] = None) -> str:
-    cfg = dict(config or {})
-    for key in ("update_base_url", "r2_public_base_url"):
-        value = normalize_base_url(str(cfg.get(key) or ""))
-        if value:
-            return value
-    env = normalize_base_url(os.environ.get("LOCALSEARCH_UPDATE_BASE_URL", ""))
-    if env:
-        return env
-    env2 = normalize_base_url(os.environ.get("R2_PUBLIC_BASE_URL", ""))
-    if env2:
-        return env2
-    return normalize_base_url(DEFAULT_UPDATE_BASE_URL)
+    """Legacy helper. Automatic installs no longer call Cloudflare R2."""
+    del config
+    return ""
 
 
 def resolve_installer_page_url(config: Optional[dict] = None) -> str:
@@ -99,11 +82,11 @@ def resolve_installer_page_url(config: Optional[dict] = None) -> str:
 
 
 def resolve_installer_object_url(config: Optional[dict] = None) -> str:
-    """Direct R2 object URL for LocalSearch_Installer.exe (site may link here)."""
-    base = resolve_update_base_url(config)
-    if not base:
-        return ""
-    return update_object_url(base, INSTALLER_OBJECT_NAME)
+    """Official installer asset on the latest GitHub Release."""
+    repo = resolve_github_repo(config)
+    return (
+        f"https://github.com/{repo}/releases/latest/download/{INSTALLER_OBJECT_NAME}"
+    )
 
 
 def update_object_url(base_url: str, name: str) -> str:
@@ -174,39 +157,81 @@ def _asset_url_by_name(release: dict, name: str) -> str:
     return ""
 
 
+def fetch_text_url(url: str, *, timeout: int = HTTP_TIMEOUT_MANIFEST) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": HTTP_USER_AGENT, "Accept": "*/*"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8")
+
+
 def fetch_github_update_manifest(config: Optional[dict] = None) -> dict:
     """
-    Load version.json from the latest GitHub Release assets.
+    Load update metadata from the latest GitHub Release.
 
-    Embeds ``_update_zip_url`` for the updater download step.
+    Prefer signed ``manifest.json`` + ``manifest.sig`` (protocol v2). Fall back to
+    legacy ``version.json`` + ``update.zip`` for older releases.
+    Embeds ``_update_zip_url``, ``_manifest_sig``, ``_release_tag`` for callers.
     """
     repo = resolve_github_repo(config)
     if not repo:
         raise RuntimeError("github_repo is not set")
     release = fetch_github_latest_release(repo)
-    manifest_url = _asset_url_by_name(release, "version.json")
+    tag = str(release.get("tag_name") or "").strip()
     zip_url = _asset_url_by_name(release, "update.zip")
-    if manifest_url:
-        manifest = fetch_json_url(manifest_url)
-    else:
-        tag = str(release.get("tag_name") or "").lstrip("v").strip()
-        body = str(release.get("body") or "").strip()
-        if not tag:
-            raise RuntimeError(f"No version.json asset and no tag on latest release of {repo}")
-        manifest = {
-            "version": tag,
-            "checksum": "",
-            "release_notes": body or f"GitHub release {tag}",
+    signed_url = _asset_url_by_name(release, "manifest.json")
+    sig_url = _asset_url_by_name(release, "manifest.sig")
+    release_id = release.get("id")
+    if signed_url and sig_url:
+        manifest = fetch_json_url(signed_url)
+        if not isinstance(manifest, dict):
+            raise ValueError("Invalid manifest.json from GitHub release")
+        sig = fetch_text_url(sig_url).strip()
+        # Verify the file as published, before any display-only fields are added.
+        from app.update.manifest import ManifestError, verify_signed_manifest
+
+        try:
+            trusted = verify_signed_manifest(
+                manifest,
+                expected_repository=repo,
+                expected_tag=tag,
+                signature_b64=sig,
+            )
+        except ManifestError as exc:
+            raise RuntimeError(f"Підпис оновлення відхилено: {exc}") from exc
+        display = {
             "history": [],
+            "github_body": str(release.get("body") or "").strip(),
         }
-    if not isinstance(manifest, dict):
-        raise ValueError("Invalid version.json from GitHub release")
-    if zip_url:
-        manifest["_update_zip_url"] = zip_url
-    elif not manifest.get("_update_zip_url"):
-        raise RuntimeError(f"Latest release of {repo} has no update.zip asset")
-    # Prefer checksum from manifest; empty checksum is allowed only if caller verifies later
-    return manifest
+        version_url = _asset_url_by_name(release, "version.json")
+        if version_url:
+            try:
+                legacy = fetch_json_url(version_url)
+                if isinstance(legacy, dict):
+                    trusted.setdefault("checksum", legacy.get("checksum") or "")
+                    display["history"] = list(legacy.get("history") or [])
+            except Exception:  # noqa: BLE001
+                pass
+        trusted["_display"] = display
+        trusted["_manifest_sig"] = sig
+        trusted["_protocol"] = 2
+        trusted["_release_tag"] = tag
+        trusted["_release_id"] = release_id
+        trusted["_github_repo"] = repo
+        if zip_url:
+            trusted["_update_zip_url"] = zip_url
+        return trusted
+
+    installer = (
+        "https://github.com/GoodAlex83/LocalSearch/releases/latest/download/"
+        "LocalSearch_Installer.exe"
+    )
+    raise RuntimeError(
+        "Реліз без дійсного manifest.sig. Автоматичне встановлення зупинено. "
+        f"Відновіть копію перевіреним інсталятором: {installer}"
+    )
 
 
 def updates_configured(config: Optional[dict] = None) -> bool:

@@ -61,6 +61,7 @@ class _OverlaySearchJob(QRunnable):
         signals: _OverlaySignals,
         *,
         fast_only: bool = False,
+        min_chars: int = 3,
     ) -> None:
         super().__init__()
         self.db_path = db_path
@@ -71,11 +72,12 @@ class _OverlaySearchJob(QRunnable):
         self.query_id = query_id
         self.signals = signals
         self.fast_only = fast_only
+        self.min_chars = max(1, int(min_chars))
 
     def run(self) -> None:
         try:
             with db.db_connection(self.db_path, readonly=True) as conn:
-                engine = SearchEngine(conn)
+                engine = SearchEngine(conn, min_chars=self.min_chars)
                 if self.fast_only:
                     page = engine.search_filename_fast(
                         self.query,
@@ -91,6 +93,7 @@ class _OverlaySearchJob(QRunnable):
                     limit=self.limit + 1,
                     offset=0,
                     include_similar=self.mode != SearchMode.CONTENT,
+                    min_chars=self.min_chars,
                 )
             has_more = len(page.results) > self.limit
             trimmed = SearchPage(
@@ -283,7 +286,16 @@ class SpotlightOverlay(QWidget):
         self.btn_content.setChecked(mode == SearchMode.CONTENT)
         self._run_search()
 
-    def _on_text(self, _text: str) -> None:
+    def _on_text(self, text: str) -> None:
+        self._query_id += 1
+        self._full_for_query = None
+        min_chars = max(1, int(getattr(self.config, "search_min_chars", 3)))
+        if len(text.strip()) < min_chars:
+            self._debounce.stop()
+            self.list.clear()
+            self.list.setVisible(False)
+            self._center_on_screen()
+            return
         self._debounce.start()
 
     def _fit_height(self) -> None:
@@ -391,6 +403,7 @@ class SpotlightOverlay(QWidget):
         qid = self._query_id
         self._full_for_query = None
         limit = min(40, int(self.config.search_limit))
+        min_chars = max(1, int(getattr(self.config, "search_min_chars", 3)))
 
         if self._mode == SearchMode.EVERYWHERE:
             fast = _OverlaySearchJob(
@@ -402,6 +415,7 @@ class SpotlightOverlay(QWidget):
                 qid,
                 self._signals,
                 fast_only=True,
+                min_chars=min_chars,
             )
             self._pool.start(fast)
 
@@ -414,6 +428,7 @@ class SpotlightOverlay(QWidget):
             qid,
             self._signals,
             fast_only=False,
+            min_chars=min_chars,
         )
         self._pool.start(full)
 
@@ -428,6 +443,7 @@ class SpotlightOverlay(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, result)
             self.list.addItem(item)
             self.list.setItemWidget(item, widget)
+            widget.reveal_clicked.connect(self._reveal_result)
         visible = self.list.count() > 0
         self.list.setVisible(visible)
         if visible:
@@ -478,9 +494,30 @@ class SpotlightOverlay(QWidget):
 
     def _reveal_selected(self) -> None:
         result = self._selected()
-        if result is None:
-            return
+        if result is not None:
+            self._reveal_result(result)
+
+    def _reveal_result(self, result: SearchResult) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        from app.utils.file_manager import reveal_location
+
         try:
-            reveal_in_explorer(result.filepath)
+            outcome = reveal_location(
+                result.filepath,
+                mode=getattr(self.config, "reveal_with", "windows"),
+                arke_exe=getattr(self.config, "arke_exe", ""),
+                new_tab=bool(getattr(self.config, "arke_new_tab", False)),
+            )
         except OSError:
             logger.exception("Reveal from overlay failed")
+            return
+        if outcome.offer_windows:
+            reply = QMessageBox.question(
+                self,
+                "Розташування",
+                f"{outcome.message}\nВідкрити через Windows?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                reveal_in_explorer(result.filepath)

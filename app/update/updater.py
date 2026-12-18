@@ -1,9 +1,10 @@
-"""PortableUpdater — download + verify + apply LocalSearch updates (GitHub / R2)."""
+"""PortableUpdater — check / plan / launch Updater.exe (GitHub Releases)."""
 
 from __future__ import annotations
 
 import gc
 import hashlib
+import json
 import logging
 import os
 import platform
@@ -12,12 +13,22 @@ import subprocess
 import sys
 import uuid
 import zipfile
+from pathlib import Path
 from typing import Callable, Optional
 
+from app.update.plan import UpdatePlan, build_update_plan, plan_to_dict
+from app.update.slots import (
+    active_slot_id,
+    confirmed_version,
+    install_root_from_exe,
+    resolve_slot_dir,
+    slot_path,
+)
 from app.update.update_channel import (
     download_http_file,
     fetch_github_update_manifest,
     fetch_json_url,
+    resolve_github_repo,
     resolve_update_base_url,
     resolve_update_source,
     update_object_url,
@@ -40,18 +51,9 @@ def version_key(version: str) -> tuple[int, ...]:
 def is_newer_version(remote: str, current: str) -> bool:
     return version_key(remote) > version_key(current)
 
-# Paths / names never overwritten by an update extract
-SKIP_EXTRACT_BASENAMES = frozenset(
-    {
-        "config.json",
-        ".env",
-    }
-)
-SKIP_EXTRACT_DIR_PREFIXES = (
-    "data/",
-    "logs/",
-    "keys/",
-)
+
+SKIP_EXTRACT_BASENAMES = frozenset({"config.json", ".env"})
+SKIP_EXTRACT_DIR_PREFIXES = ("data/", "logs/", "keys/")
 SKIP_EXTRACT_SUFFIXES = (".db", "-wal", "-shm")
 
 PROCESS_NAMES = (
@@ -93,12 +95,13 @@ class PortableUpdater:
         if base_dir:
             self.base_dir = base_dir
         elif getattr(sys, "frozen", False):
-            self.base_dir = os.path.dirname(sys.executable)
+            self.base_dir = str(install_root_from_exe(sys.executable))
         else:
-            self.base_dir = os.path.dirname(os.path.abspath(__file__))
+            self.base_dir = str(Path(__file__).resolve().parents[2])
 
         self.temp_dir = os.path.join(self.base_dir, f"update_{uuid.uuid4().hex}")
         self.is_windows = platform.system() == "Windows"
+        self.last_plan: UpdatePlan | None = None
 
     def _emit_progress(
         self,
@@ -120,34 +123,229 @@ class PortableUpdater:
             raise RuntimeError("update_base_url is not set")
         url = update_object_url(self.update_base_url, "version.json")
         logger.info("Checking updates: %s", url)
-        return fetch_json_url(url)
+        data = fetch_json_url(url)
+        data["_protocol"] = 1
+        return data
+
+    def local_content_root(self) -> Path:
+        root = Path(self.base_dir)
+        slot = resolve_slot_dir(root)
+        return slot if slot is not None else root
+
+    def current_confirmed_version(self, fallback: str) -> str:
+        ver = confirmed_version(self.base_dir)
+        return ver or fallback
 
     def check_update(self, current_version: str) -> dict | None:
         try:
             if self.update_source == "github":
-                from app.update.update_channel import resolve_github_repo
-
                 if not resolve_github_repo(self._config):
                     logger.info("Update check skipped — github_repo not set")
                     return None
             elif not self.update_base_url:
                 logger.info("Update check skipped — no update_base_url")
                 return None
+            effective = self.current_confirmed_version(current_version)
             manifest = self._fetch_manifest()
             remote = str(manifest.get("version") or "")
-            if remote and is_newer_version(remote, current_version):
-                logger.info("Update available: %s → %s", current_version, remote)
+            if remote and is_newer_version(remote, effective):
+                logger.info("Update available: %s → %s", effective, remote)
                 return manifest
-            if remote and remote != current_version:
+            if remote and remote != effective:
                 logger.info(
                     "Remote %s is not newer than %s — skip",
                     remote,
-                    current_version,
+                    effective,
                 )
             return None
         except Exception as exc:  # noqa: BLE001
             logger.warning("Update check failed: %s", exc)
-            return None
+            raise
+
+    def build_plan(self, manifest: dict, *, force_full: bool = False) -> UpdatePlan:
+        protocol = int(manifest.get("_protocol") or manifest.get("schema_version") or 1)
+        if protocol >= 2 and manifest.get("files") and manifest.get("full"):
+            from app.update.signature import SignatureError
+
+            sig = str(manifest.get("_manifest_sig") or manifest.get("signature") or "")
+            repo = resolve_github_repo(self._config) or str(
+                manifest.get("repository") or manifest.get("_github_repo") or ""
+            )
+            try:
+                plan = build_update_plan(
+                    manifest=manifest,
+                    local_root=self.local_content_root(),
+                    signature_b64=sig or None,
+                    expected_repository=repo or None,
+                    force_full=force_full,
+                )
+            except SignatureError as exc:
+                # Clients built without bundled public_key.pem can still take full zip.
+                if "public_key.pem missing" not in str(exc):
+                    raise
+                logger.warning(
+                    "Signed plan unavailable (%s); falling back to full zip", exc
+                )
+            else:
+                self.last_plan = plan
+                return plan
+        # Legacy: always full zip
+        checksum = str(manifest.get("checksum") or "")
+        url = str(manifest.get("_update_zip_url") or "").strip()
+        if not url:
+            url = update_object_url(self.update_base_url, "update.zip")
+        # Unknown size until download — use 0 and UI shows full
+        from app.update.plan import FileNeed, UpdatePlan as UP
+
+        plan = UP(
+            version=str(manifest.get("version") or ""),
+            mode="full",
+            manifest={
+                "schema_version": 1,
+                "version": str(manifest.get("version") or ""),
+                "repository": resolve_github_repo(self._config) or "",
+                "files": [],
+                "full": {"url": url, "size": 0, "sha256": checksum},
+                "release_notes": str(manifest.get("release_notes") or ""),
+                "_legacy": True,
+                "_update_zip_url": url,
+                "checksum": checksum,
+            },
+            to_fetch=[
+                FileNeed(
+                    path="update.zip",
+                    size=0,
+                    sha256=checksum,
+                    url=url,
+                    reason="full",
+                )
+            ],
+            download_bytes=0,
+            full_bytes=0,
+            files_total=0,
+            files_replace=0,
+            files_delete=0,
+            reason="legacy full zip",
+        )
+        self.last_plan = plan
+        return plan
+
+    def find_updater_exe(self) -> Path | None:
+        root = Path(self.base_dir)
+        for candidate in (
+            root / "Updater.exe",
+            root / "updater.exe",
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def launch_updater(
+        self,
+        plan: UpdatePlan,
+        *,
+        also_start_agent: bool = False,
+    ) -> Path:
+        """Write plan.json and start Updater.exe. This process keeps running."""
+        updater = self.find_updater_exe()
+        resume = False
+        work = self._find_resumable_work(plan.version)
+        if work is None:
+            work = Path(self.base_dir) / f"update_{uuid.uuid4().hex}"
+            work.mkdir(parents=True, exist_ok=True)
+        else:
+            resume = True
+        plan_path = work / "plan.json"
+        plan_path.write_text(
+            json.dumps(plan_to_dict(plan), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        if updater is None:
+            # Legacy fallback: download zip ourselves and use PowerShell apply
+            if plan.mode == "full" and plan.to_fetch:
+                zip_path = self.download_and_verify(
+                    {
+                        "checksum": plan.to_fetch[0].sha256,
+                        "_update_zip_url": plan.to_fetch[0].url,
+                    }
+                )
+                if not zip_path:
+                    raise RuntimeError("Не вдалося завантажити update.zip")
+                self.apply_update_and_restart(
+                    zip_path,
+                    "LocalSearch.exe",
+                    also_start_agent=also_start_agent,
+                )
+                return
+            raise RuntimeError("Updater.exe не знайдено; часткове оновлення неможливе")
+
+        args = [
+            str(updater),
+            "--install-dir",
+            self.base_dir,
+            "--plan",
+            str(plan_path),
+            "--work-dir",
+            str(work),
+        ]
+        if also_start_agent:
+            args.append("--also-start-agent")
+        if resume:
+            args.append("--resume")
+        from app.update.pyi_env import env_for_independent_frozen
+
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        startupinfo = None
+        if self.is_windows:
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0
+        from app.update.transfer import start_updater_process
+
+        start_updater_process(
+            args,
+            creationflags=create_no_window if self.is_windows else 0,
+            startupinfo=startupinfo,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            cwd=str(Path(self.base_dir)),
+            env=env_for_independent_frozen(),
+        )
+        return work
+
+    def _find_resumable_work(self, version: str) -> Path | None:
+        """Reuse an unfinished work dir that still has blobs for this version."""
+        root = Path(self.base_dir)
+        candidates = sorted(root.glob("update_*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for work in candidates[:8]:
+            if not work.is_dir():
+                continue
+            if (work / "cancel.json").is_file():
+                continue
+            blobs = work / "blobs"
+            if not blobs.is_dir():
+                continue
+            plan_path = work / "plan.json"
+            if not plan_path.is_file():
+                continue
+            try:
+                data = json.loads(plan_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if str(data.get("version") or "") != version:
+                continue
+            progress = work / "progress.json"
+            if progress.is_file():
+                try:
+                    phase = str(json.loads(progress.read_text(encoding="utf-8")).get("phase") or "")
+                except (OSError, json.JSONDecodeError):
+                    phase = ""
+                if phase in {"switching", "probing", "confirmed", "done"}:
+                    continue
+            return work
+        return None
 
     def download_and_verify(
         self,
@@ -247,6 +445,7 @@ class PortableUpdater:
         also_start_agent: bool = False,
         on_progress: Optional[ProgressCallback] = None,
     ) -> None:
+        """Legacy PowerShell apply for installs without Updater.exe."""
         target_dir = self.base_dir
         extracted_dir = os.path.join(self.temp_dir, "extracted")
         self._emit_progress(on_progress, "extract", 88, "Розпакування архіву…")
@@ -272,8 +471,6 @@ class PortableUpdater:
                 if also_start_agent
                 else ""
             )
-            # Single hidden PowerShell — no .bat/cmd/timeout (those flash consoles).
-            # Rename-then-copy for ERROR 32 when DLLs are still locked.
             ps_script = f"""$ErrorActionPreference = 'Continue'
 Start-Sleep -Seconds 2
 foreach ($n in @({kill_names})) {{
@@ -330,18 +527,23 @@ if ($failed.Count -gt 0) {{
 if (-not (Test-Path -LiteralPath (Join-Path $dst '{executable_name}'))) {{
   exit 1
 }}
+# Clear PyInstaller private env so replaced onefile/onedir EXE is a top-level process
+# (avoids: _PYI_APPLICATION_HOME_DIR environment variable is not defined!)
+Remove-Item Env:_PYI_ARCHIVE_FILE -ErrorAction SilentlyContinue
+Remove-Item Env:_PYI_APPLICATION_HOME_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:_PYI_PARENT_PROCESS_LEVEL -ErrorAction SilentlyContinue
+Remove-Item Env:_PYI_SPLASH_IPC -ErrorAction SilentlyContinue
+$env:PYINSTALLER_RESET_ENVIRONMENT = '1'
 Start-Process -FilePath '{gui_exe}'
 {start_agent}Start-Sleep -Seconds 5
 Remove-Item -LiteralPath '{self.temp_dir}' -Recurse -Force -ErrorAction SilentlyContinue
 """
             with open(ps_path, "w", encoding="utf-8") as f:
                 f.write(ps_script)
-            # CREATE_NO_WINDOW alone (not with DETACHED) — hides console host.
-            # -WindowStyle Hidden covers hosts that still allocate a window.
             create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0  # SW_HIDE
+            startupinfo.wShowWindow = 0
             subprocess.Popen(
                 [
                     "powershell.exe",

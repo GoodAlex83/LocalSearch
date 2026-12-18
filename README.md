@@ -3,6 +3,7 @@
 Швидкий пошук файлів і документів на вашому комп’ютері з Windows — як Spotlight на Mac, але повністю офлайн. Нічого не відправляється в хмару: індекс і пошук лишаються на ПК.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![windows-tests](https://github.com/GoodAlex83/LocalSearch/actions/workflows/windows-tests.yml/badge.svg)](https://github.com/GoodAlex83/LocalSearch/actions/workflows/windows-tests.yml)
 
 ## Встановлення (один файл)
 
@@ -92,20 +93,23 @@ run_indexer.bat      REM один прохід індексації
 ## Збірка та реліз
 
 ```bat
-build.bat                      REM три .exe + update.zip + version.json
-build_installer.bat            REM LocalSearch_Installer.exe (меню + процес встановлення)
+build.bat                      REM payload + wrappers + Updater + update.zip + manifests
+build_installer.bat            REM LocalSearch_Installer.exe
 python build_release.py --notes "Коротко, що змінилось"
+python build_release.py --no-bump --publish
 ```
 
 Після збірки в `dist\LocalSearch\`:
 
-- `LocalSearch.exe` — вікно пошуку
-- `LocalSearchIndexer.exe` — індексатор
-- `LocalSearchAgent.exe` — агент у треї
+- `LocalSearch.exe` / `LocalSearchAgent.exe` / `LocalSearchIndexer.exe` — стабільні обгортки
+- `Updater.exe` — окремий процес встановлення оновлень
+- `.updates\slots\<id>\` — активна версія (exe + `_internal`)
 
-Інсталятор: `dist\LocalSearch_Installer.exe`
+Артефакти релізу: `update.zip`, `version.json` (legacy), `manifest.json` + `manifest.sig` (підписаний протокол v2).
 
-Подробиці R2: [docs/CLOUDFLARE_R2.md](docs/CLOUDFLARE_R2.md).  
+Публікація йде в **GitHub Releases** (`GoodAlex83/LocalSearch`): повний ZIP на тегу `vX.Y.Z`, файли за SHA-256 — у службових prerelease `payload-vX.Y.Z-*`. Потрібен `keys/update_signing.pem` (див. `keys/update_signing.example.md`).
+
+Єдиний канал оновлень — GitHub Releases. Стара інструкція R2 архівна: [docs/CLOUDFLARE_R2.md](docs/CLOUDFLARE_R2.md).  
 Сторінка на сайті: [docs/FINZVIT_DOWNLOAD.md](docs/FINZVIT_DOWNLOAD.md).
 
 ## Фоновий агент
@@ -120,8 +124,16 @@ python build_release.py --notes "Коротко, що змінилось"
 ## Тести
 
 ```bat
-python -m pytest tests -q
+python -m pytest tests -q --ignore=tests/test_ntfs_usn.py
+python scripts/bench_search.py --files 2000 --queries 10
 ```
+
+## Інструменти в історії змін
+
+| Інструмент | Завдання |
+|---|---|
+| Cursor | План `docs/CURSOR_PLAN_GITHUB_ARKE.md`: GitHub-оновлення, пошук, Arke, індексатор |
+| Codex | Аудит оновлень, пошуку та сумісності з Arke (див. той самий документ) |
 
 ## Безпека
 

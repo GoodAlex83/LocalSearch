@@ -6,61 +6,50 @@ echo Installing dependencies...
 python -m pip install -r requirements.txt
 if errorlevel 1 exit /b 1
 
-echo Building LocalSearch.exe ...
-python -m PyInstaller --noconfirm --clean --windowed --name LocalSearch ^
-  --icon=assets\app.ico ^
-  --add-data "assets\app.ico;assets" ^
-  --add-data "assets\app.png;assets" ^
-  --hidden-import=app.indexer.office_parser ^
-  --hidden-import=app.indexer.pdf_parser ^
-  --hidden-import=app.indexer.text_parser ^
-  --hidden-import=pypdf ^
-  --collect-all PySide6 ^
-  app\main.py
+echo.
+echo Building shared onedir payload (LocalSearch.spec)...
+python -m PyInstaller --noconfirm --clean LocalSearch.spec
 if errorlevel 1 exit /b 1
 
-echo Building LocalSearchIndexer.exe ...
-python -m PyInstaller --noconfirm --clean --console --name LocalSearchIndexer ^
-  --icon=assets\app.ico ^
-  --hidden-import=app.indexer.office_parser ^
-  --hidden-import=app.indexer.pdf_parser ^
-  --hidden-import=app.indexer.text_parser ^
-  --hidden-import=pypdf ^
-  app\indexer\indexer.py
-if errorlevel 1 exit /b 1
-
-echo Building LocalSearchAgent.exe ...
-python -m PyInstaller --noconfirm --clean --windowed --name LocalSearchAgent ^
-  --icon=assets\app.ico ^
-  --add-data "assets\app.ico;assets" ^
-  --add-data "assets\app.png;assets" ^
-  --hidden-import=app.indexer.office_parser ^
-  --hidden-import=watchdog ^
-  --hidden-import=watchdog.observers ^
-  --hidden-import=watchdog.events ^
-  --collect-all PySide6 ^
-  app\agent\agent.py
+if exist "dist\LocalSearch_payload" rmdir /s /q "dist\LocalSearch_payload"
+move /Y "dist\LocalSearch" "dist\LocalSearch_payload" >nul
 if errorlevel 1 exit /b 1
 
 echo.
-echo Assembling dist\LocalSearch\ bundle ...
-copy /Y "dist\LocalSearchIndexer\LocalSearchIndexer.exe" "dist\LocalSearch\LocalSearchIndexer.exe" >nul
-copy /Y "dist\LocalSearchAgent\LocalSearchAgent.exe" "dist\LocalSearch\LocalSearchAgent.exe" >nul
+echo Building root bootstrap wrappers...
+python scripts\build_bootstraps.py
+if errorlevel 1 exit /b 1
 
 echo.
-echo Packaging release (update.zip + version.json)...
-python build_release.py --notes "LocalSearch release" --skip-publish
+echo Building Updater.exe...
+python -m PyInstaller --noconfirm --clean Updater.spec
 if errorlevel 1 exit /b 1
+
+echo.
+echo Assembling dist\LocalSearch (wrappers + version slot)...
+python scripts\assemble_dist.py --payload dist\LocalSearch_payload --wrappers dist\bootstrap_wrappers --updater dist\Updater.exe --out dist\LocalSearch
+if errorlevel 1 exit /b 1
+
+echo.
+echo Size report (payload)...
+python scripts\size_report.py --dir dist\LocalSearch_payload
+echo.
+echo Packaging release (update.zip + manifests)...
+python build_release.py --no-bump --notes "LocalSearch release" --skip-publish
+if errorlevel 1 exit /b 1
+
+echo.
+echo Size report (update.zip)...
+python scripts\size_report.py --dir dist\LocalSearch --zip update.zip
 
 echo.
 echo Done. Binaries:
 echo   dist\LocalSearch\LocalSearch.exe
-echo   dist\LocalSearch\LocalSearchIndexer.exe
 echo   dist\LocalSearch\LocalSearchAgent.exe
-echo   update.zip / version.json
+echo   dist\LocalSearch\LocalSearchIndexer.exe
+echo   dist\LocalSearch\Updater.exe
+echo   update.zip / version.json / manifest.json / manifest.sig
 echo.
-echo Publish to R2:  python build_release.py --no-bump --publish
-echo Installer:      build_installer.bat
-echo Run GUI:        run_exe.bat
-echo Run agent:      run_agent.bat
+echo Publish:  python build_release.py --no-bump --publish
+echo Installer: build_installer.bat
 endlocal

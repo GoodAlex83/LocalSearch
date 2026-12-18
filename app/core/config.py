@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 APP_NAME = "LocalSearch"
@@ -27,6 +29,7 @@ DEFAULT_EXCLUDED_DIRECTORIES = [
     ".cursor",
     ".idea",
     ".vs",
+    ".updates",
     # High-churn OS / browser / tooling caches (path segment match)
     "Temp",
     "tmp",
@@ -96,9 +99,22 @@ def get_lock_path() -> Path:
 
 
 def get_project_root() -> Path:
-    """Project / install root (useful for development fixtures)."""
+    """Project / install root (never a version slot when wrappers are used)."""
+    env = os.environ.get("LOCALSEARCH_INSTALL_ROOT", "").strip()
+    if env:
+        return Path(env).resolve()
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        exe_dir = Path(sys.executable).resolve().parent
+        # Slot layout: .../.updates/slots/<id>/ → walk up to install root
+        parts = list(exe_dir.parts)
+        if ".updates" in parts and "slots" in parts:
+            try:
+                from app.update.slots import install_root_from_exe
+
+                return install_root_from_exe(exe_dir)
+            except Exception:  # noqa: BLE001
+                pass
+        return exe_dir
     return Path(__file__).resolve().parents[2]
 
 
@@ -160,6 +176,12 @@ class AppConfig:
     last_app_update_check_ts: float = 0.0
     # Last version the user dismissed from a tray update balloon (session+persist)
     dismissed_update_version: str = ""
+    # Where «Показати у папці» opens. Windows stays the default until the user chooses.
+    reveal_with: str = "windows"  # windows | arke | auto
+    arke_exe: str = ""
+    arke_new_tab: bool = False
+    # Optional: limit search to the folder currently open in Arke (off by default).
+    arke_folder_search: bool = False
 
     def resolved_database_path(self) -> Path:
         if self.database_path:
@@ -211,6 +233,10 @@ class AppConfig:
             }
         )
         self.update_source = src
+        if "r2.dev" in (self.update_base_url or "").lower() or "cloudflare" in (
+            self.update_base_url or ""
+        ).lower():
+            self.update_base_url = ""
         if not self.github_repo:
             self.github_repo = resolve_github_repo({"github_repo": self.github_repo}) or (
                 DEFAULT_GITHUB_REPO or ""
@@ -261,32 +287,98 @@ def _merge_default_exclusions(cfg: AppConfig) -> bool:
     return changed
 
 
+@contextmanager
+def _config_lock(path: Path) -> Iterator[None]:
+    """One writer at a time for the profile config."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    handle = lock_path.open("a+b")
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
+
+
+def _read_config_file(path: Path) -> AppConfig | None:
+    if not path.is_file():
+        return None
+    with path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("config root must be an object")
+    return AppConfig.from_dict(data)
+
+
+def _write_config_file(path: Path, config: AppConfig) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = deepcopy(config.to_dict())
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
 def load_config() -> AppConfig:
     path = get_config_path()
-    if not path.exists():
-        cfg = default_config()
-        save_config(cfg)
-        return cfg
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            raise ValueError("config root must be an object")
-        cfg = AppConfig.from_dict(data)
+    with _config_lock(path):
+        try:
+            cfg = _read_config_file(path)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            cfg = None
+        if cfg is None:
+            cfg = default_config()
+            _write_config_file(path, cfg)
+            return cfg
         if _merge_default_exclusions(cfg):
-            save_config(cfg)
-        return cfg
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        cfg = default_config()
-        save_config(cfg)
+            _write_config_file(path, cfg)
         return cfg
 
 
 def save_config(config: AppConfig) -> None:
     path = get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = deepcopy(config.to_dict())
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    tmp.replace(path)
+    with _config_lock(path):
+        _write_config_file(path, config)
+
+
+def update_config_fields(changes: dict[str, Any]) -> AppConfig:
+    """Change only the named fields. Other keys stay as they are on disk."""
+    path = get_config_path()
+    with _config_lock(path):
+        try:
+            cfg = _read_config_file(path) or default_config()
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            cfg = default_config()
+        data = cfg.to_dict()
+        for key, value in changes.items():
+            if key in data:
+                data[key] = value
+        updated = AppConfig.from_dict(data)
+        _write_config_file(path, updated)
+        return updated

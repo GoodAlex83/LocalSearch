@@ -7,12 +7,11 @@ import sys
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import QMessageBox, QProgressDialog, QWidget
 
-from app.core.config import AppConfig, save_config
+from app.core.config import AppConfig
 from app.update.update_channel import (
     resolve_installer_object_url,
     resolve_installer_page_url,
@@ -38,13 +37,12 @@ class UpdateApplySignals(QObject):
 
     progress = Signal(str, int, str)  # phase, percent, message
     failed = Signal(str)
-    ready = Signal(str)  # zip_path
+    ready = Signal(object)  # UpdatePlan
 
 
 def should_check_updates(config: AppConfig) -> bool:
     if updates_configured(config.as_update_config()):
         return True
-    # Frozen builds still attempt a check when defaults can resolve a channel.
     return bool(getattr(sys, "frozen", False)) and bool(
         resolve_update_base_url(config.as_update_config())
     )
@@ -67,18 +65,53 @@ def format_manifest_notes(manifest: dict) -> str:
     return "\n".join(lines).strip() or "Доступне нове оновлення."
 
 
+def _shown_version(config: AppConfig) -> str:
+    from app import __version__ as pkg_version
+    from app.update.session import installed_display_version
+
+    return installed_display_version(pkg_version, getattr(config, "version", None)) or "0.0.0"
+
+
+_COORDINATOR = None
+
+
+def default_coordinator():
+    global _COORDINATOR
+    from app.core.config import get_app_data_dir
+    from app.update.session import UpdateCoordinator
+
+    if _COORDINATOR is None:
+        _COORDINATOR = UpdateCoordinator(get_app_data_dir() / "updates")
+    return _COORDINATOR
+
+
 def check_updates_async(config: AppConfig, signals: UpdateCheckSignals) -> None:
+    coordinator = default_coordinator()
+    if not coordinator.begin_check():
+        signals.error.emit("Перевірка вже виконується")
+        return
+
     def worker() -> None:
         try:
             updater = PortableUpdater(config=config.as_update_config())
-            current = config.version or "0.0.0"
-            manifest = updater.check_update(current)
+            current = _shown_version(config)
+            try:
+                manifest = updater.check_update(current)
+            except Exception as exc:  # noqa: BLE001
+                signals.error.emit(str(exc))
+                return
+            version = str((manifest or {}).get("version") or "")
+            if manifest and coordinator.is_skipped(version):
+                signals.none.emit()
+                return
             if manifest:
                 signals.found.emit(manifest)
             else:
                 signals.none.emit()
         except Exception as exc:  # noqa: BLE001
             signals.error.emit(str(exc))
+        finally:
+            coordinator.end_check()
 
     threading.Thread(target=worker, daemon=True, name="UpdateCheck").start()
 
@@ -90,107 +123,188 @@ def prompt_and_apply_update(
     *,
     also_start_agent: bool = False,
 ) -> bool:
-    """Show update prompt. Returns True if user accepted install, False if declined."""
-    version = str(manifest.get("version") or "?")
-    body = format_manifest_notes(manifest)
-    reply = QMessageBox.question(
-        parent,
-        f"Оновлення {version}",
-        f"Доступна версія {version} (зараз {config.version or '?'}).\n\n"
-        f"{body}\n\nЗавантажити і встановити зараз?",
-        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-    )
-    if reply != QMessageBox.StandardButton.Yes:
+    """Show update prompt with plan details. Returns True if user accepted."""
+    from app.core.config import get_project_root
+    from app.update.root_restore import restore_message, root_restore_reason
+
+    restore = root_restore_reason(get_project_root())
+    if restore:
+        QMessageBox.information(parent, "Потрібен інсталятор", restore_message(restore))
+        open_installer_download_page(config)
         return False
 
-    progress = QProgressDialog("Завантаження оновлення…", "Скасувати", 0, 100, parent)
+    coordinator = default_coordinator()
+    if not coordinator.begin_check():
+        QMessageBox.information(parent, "Оновлення", "Оновлення вже триває")
+        return False
+
+    version = str(manifest.get("version") or "?")
+    current = _shown_version(config)
+    updater = PortableUpdater(config=config.as_update_config())
+
+    # Build plan before confirm so UI can show size/mode (hashing may take a moment)
+    wait = QProgressDialog("Підготовка плану оновлення…", None, 0, 0, parent)
+    wait.setWindowTitle("LocalSearch — оновлення")
+    wait.setMinimumDuration(0)
+    wait.setCancelButton(None)
+    wait.show()
+
+    plan_holder: dict = {"plan": None, "error": ""}
+
+    def plan_worker() -> None:
+        try:
+            plan_holder["plan"] = updater.build_plan(manifest)
+        except Exception as exc:  # noqa: BLE001
+            plan_holder["error"] = str(exc)
+
+    t = threading.Thread(target=plan_worker, daemon=True, name="UpdatePlan")
+    t.start()
+    while t.is_alive():
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.processEvents()
+        t.join(0.05)
+    wait.close()
+
+    if plan_holder["error"] or plan_holder["plan"] is None:
+        coordinator.end_check()
+        QMessageBox.warning(
+            parent,
+            "Оновлення",
+            plan_holder["error"] or "Не вдалося побудувати план оновлення.",
+        )
+        return False
+
+    plan = plan_holder["plan"]
+    body = format_manifest_notes(manifest)
+    from app.update.session import format_progress
+
+    box = QMessageBox(parent)
+    box.setWindowTitle(f"Оновлення {version}")
+    box.setText(
+        f"Поточна версія: {current}\n"
+        f"Доступна версія: {version}\n\n"
+        f"{plan.summary_uk()}\n\n"
+        f"{format_progress(phase='ready', transferred=0, total=plan.download_bytes, mode=plan.mode)}\n\n"
+        f"{body}"
+    )
+    download_btn = box.addButton("Завантажити", QMessageBox.ButtonRole.AcceptRole)
+    later_btn = box.addButton("Пізніше", QMessageBox.ButtonRole.RejectRole)
+    skip_btn = box.addButton("Пропустити цю версію", QMessageBox.ButtonRole.DestructiveRole)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is skip_btn:
+        coordinator.decide("skip", version)
+        coordinator.end_check()
+        return False
+    if clicked is later_btn or clicked is not download_btn:
+        coordinator.end_check()
+        return False
+
+    from PySide6.QtCore import Qt, QTimer
+
+    from app.update.session import cancel_allowed, format_progress, read_progress, request_cancel
+
+    progress = QProgressDialog("Запуск встановлення…", "Скасувати", 0, 100, parent)
     progress.setWindowTitle("LocalSearch — оновлення")
+    progress.setWindowModality(Qt.WindowModality.NonModal)
     progress.setMinimumDuration(0)
     progress.setValue(0)
     progress.setAutoClose(False)
     progress.setAutoReset(False)
+    progress.setLabelText(
+        format_progress(phase="ready", transferred=0, total=plan.download_bytes, mode=plan.mode)
+    )
     progress.show()
 
-    updater = PortableUpdater(config=config.as_update_config())
-    cancelled = {"v": False}
-    signals = UpdateApplySignals(parent)
+    work_holder: dict = {"path": None}
+    timer = QTimer(progress)
+
+    def finish(message: str, *, failed: bool, offer_restart: bool = False) -> None:
+        timer.stop()
+        progress.close()
+        coordinator.end_check()
+        if failed and message:
+            box = QMessageBox(parent)
+            box.setWindowTitle("Оновлення")
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setText(message)
+            retry = box.addButton("Повторити", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Закрити", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is retry:
+                prompt_and_apply_update(
+                    parent, config, manifest, also_start_agent=also_start_agent
+                )
+            return
+        if offer_restart:
+            box = QMessageBox(parent)
+            box.setWindowTitle("Оновлення")
+            box.setText(message or "Оновлення встановлено.")
+            now_btn = box.addButton("Перезапустити зараз", QMessageBox.ButtonRole.AcceptRole)
+            later_btn = box.addButton("При виході", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is now_btn:
+                from PySide6.QtWidgets import QApplication
+
+                QApplication.instance().quit()
+            else:
+                del later_btn
+            return
+        if message and not failed:
+            QMessageBox.information(parent, "Оновлення", message)
 
     def on_cancel() -> None:
-        cancelled["v"] = True
+        data = read_progress(work_holder["path"]) if work_holder["path"] else {"phase": "ready"}
+        phase = str(data.get("phase") or "ready")
+        if not cancel_allowed(phase):
+            progress.setLabelText("Перемикання вже почалося. Скасування вимкнено.")
+            return
+        if work_holder["path"] is not None:
+            request_cancel(work_holder["path"])
+        finish("Завантаження скасовано. Пошук лишається доступним.", failed=False)
 
     progress.canceled.connect(on_cancel)
 
-    def on_progress_ui(phase: str, percent: int, message: str) -> None:
-        if cancelled["v"]:
+    def poll() -> None:
+        work = work_holder["path"]
+        if work is None:
             return
-        progress.setLabelText(message or phase)
-        progress.setValue(max(0, min(100, int(percent))))
-
-    def on_failed(msg: str) -> None:
-        progress.close()
-        if not cancelled["v"]:
-            QMessageBox.warning(parent, "Оновлення", msg or "Не вдалося завантажити оновлення.")
-
-    def on_ready(zip_path: str) -> None:
-        if cancelled["v"]:
-            progress.close()
-            return
-        # Persist new version + URL before restart
-        config.version = version
-        config.update_base_url = resolve_update_base_url(config.as_update_config())
-        config.update_channel = "https"
-        try:
-            save_config(config)
-        except Exception:
-            logger.exception("Failed to save config before update")
-        try:
-            import json
-            from pathlib import Path
-
-            vpath = Path(updater.base_dir) / "version.json"
-            vpath.write_text(
-                json.dumps(manifest, indent=2, ensure_ascii=False),
-                encoding="utf-8",
+        data = read_progress(work)
+        phase = str(data.get("phase") or "downloading")
+        transferred = int(data.get("transferred") or 0)
+        total = int(data.get("total") or plan.download_bytes or 0)
+        progress.setLabelText(
+            format_progress(phase=phase, transferred=transferred, total=total, mode=plan.mode)
+        )
+        if data.get("percent") is not None:
+            progress.setValue(max(0, min(100, int(data["percent"]))))
+        if not cancel_allowed(phase):
+            progress.setCancelButton(None)
+        if phase == "done":
+            finish(
+                "Оновлення встановлено.",
+                failed=False,
+                offer_restart=True,
             )
-        except Exception:
-            pass
-        progress.setValue(95)
-        progress.setLabelText("Встановлення і перезапуск…")
+        elif phase == "failed":
+            journal = work / "journal.json"
+            detail = str(data.get("message") or "Оновлення не встановлено.")
+            if journal.is_file():
+                detail = f"{detail}\nЖурнал: {journal}"
+            finish(detail, failed=True)
 
-        def apply_worker() -> None:
-            def report(phase: str, percent: int, message: str = "", *_a) -> None:
-                signals.progress.emit(phase, int(percent), message or phase)
+    try:
+        work_holder["path"] = updater.launch_updater(plan, also_start_agent=also_start_agent)
+    except SystemExit:
+        coordinator.end_check()
+        raise
+    except Exception as exc:  # noqa: BLE001
+        finish(str(exc), failed=True)
+        return False
 
-            try:
-                updater.apply_update_and_restart(
-                    zip_path,
-                    "LocalSearch.exe",
-                    also_start_agent=also_start_agent,
-                    on_progress=report,
-                )
-            except Exception as exc:  # noqa: BLE001
-                signals.failed.emit(str(exc))
-
-        threading.Thread(target=apply_worker, daemon=True, name="UpdateApplyInstall").start()
-
-    signals.progress.connect(on_progress_ui)
-    signals.failed.connect(on_failed)
-    signals.ready.connect(on_ready)
-
-    def worker() -> None:
-        def report(phase: str, percent: int, message: str = "", *_a) -> None:
-            signals.progress.emit(phase, int(percent), message or phase)
-
-        zip_path = updater.download_and_verify(manifest, on_progress=report)
-        if cancelled["v"]:
-            signals.failed.emit("")
-            return
-        if not zip_path:
-            signals.failed.emit("Не вдалося завантажити оновлення.")
-            return
-        signals.ready.emit(zip_path)
-
-    threading.Thread(target=worker, daemon=True, name="UpdateApply").start()
+    timer.timeout.connect(poll)
+    timer.start(500)
     return True
 
 

@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.utils.file_utils import (
@@ -31,6 +31,14 @@ class ScannedFile:
     file_size: int
 
 
+@dataclass
+class WalkState:
+    """Filled while walking. incomplete means some directories were skipped."""
+
+    incomplete: bool = False
+    skipped_dirs: list[str] = field(default_factory=list)
+
+
 def _display_path(full: str) -> str:
     if full.startswith("\\\\?\\UNC\\"):
         return "\\" + full[7:]
@@ -47,11 +55,13 @@ def iter_files(
     excluded_patterns: list[str],
     extra_paths_to_skip: set[str] | None = None,
     on_progress: ProgressCallback | None = None,
+    walk_state: WalkState | None = None,
 ) -> Iterator[ScannedFile]:
     """
     Recursively yield files under root.
 
     Does not follow directory reparse points / symlinks (cycle-safe default).
+    Unreadable directories mark walk_state.incomplete so callers skip purge.
     """
     root_path = Path(root)
     start = to_long_path(root_path)
@@ -118,6 +128,9 @@ def iter_files(
                         continue
         except (PermissionError, FileNotFoundError, OSError) as exc:
             logger.warning("Cannot scan directory %s: %s", current, exc)
+            if walk_state is not None:
+                walk_state.incomplete = True
+                walk_state.skipped_dirs.append(_display_path(current))
             continue
 
 

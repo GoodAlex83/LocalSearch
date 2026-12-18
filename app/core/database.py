@@ -467,6 +467,12 @@ def delete_missing_for_root(
     return cur.rowcount
 
 
+def clear_files_for_root(conn: sqlite3.Connection, scan_root_id: int) -> int:
+    """Remove indexed rows for one root. Other roots stay intact."""
+    cur = conn.execute("DELETE FROM files WHERE scan_root_id = ?", (scan_root_id,))
+    return int(cur.rowcount or 0)
+
+
 def clear_all_files(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM files")
     try:

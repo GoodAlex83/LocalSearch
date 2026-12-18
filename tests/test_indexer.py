@@ -9,11 +9,108 @@ from unittest import mock
 from app.core import database as db
 from app.core.config import AppConfig
 from app.core.models import ContentIndexStatus
-from app.indexer.indexer import Indexer
+from app.indexer.indexer import Indexer, _path_under_root
+from app.indexer.scanner import iter_files
 
 
 def _make_indexer(cfg: AppConfig) -> Indexer:
     return Indexer(cfg)
+
+
+def test_drive_root_and_nested_paths_match() -> None:
+    assert _path_under_root(r"D:\Docs\a.txt", "D:\\") is True
+    assert _path_under_root(r"D:\Docs\a.txt", r"D:\Docs") is True
+    assert _path_under_root(r"D:\Docs\a.txt", "E:\\") is False
+    assert _path_under_root(r"\\server\share\a.txt", r"\\server\share") is True
+    assert _path_under_root(r"\\server\other\a.txt", r"\\server\share") is False
+
+
+def test_deepest_root_wins(app_config: AppConfig, tmp_path: Path) -> None:
+    outer = tmp_path / "outer"
+    inner = outer / "inner"
+    inner.mkdir(parents=True)
+    (outer / "o.txt").write_text("outer", encoding="utf-8")
+    (inner / "i.txt").write_text("inner", encoding="utf-8")
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        outer_root = db.add_scan_root(conn, str(outer))
+        inner_root = db.add_scan_root(conn, str(inner))
+    indexer = _make_indexer(app_config)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        roots = db.list_scan_roots(conn, enabled_only=True)
+    chosen = indexer._root_for_path(roots, str(inner / "i.txt"))
+    assert chosen is not None
+    assert chosen.id == inner_root.id
+    assert chosen.id != outer_root.id
+
+
+def test_rebuild_one_root_keeps_the_other(app_config: AppConfig, tmp_path: Path) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    for i in range(7):
+        (first / f"f{i}.txt").write_text(f"f{i}", encoding="utf-8")
+    (second / "only.txt").write_text("keep", encoding="utf-8")
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        r1 = db.add_scan_root(conn, str(first))
+        r2 = db.add_scan_root(conn, str(second))
+    indexer = _make_indexer(app_config)
+    indexer.run()
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM files WHERE scan_root_id = ?", (r1.id,)
+        ).fetchone()[0] == 7
+        assert conn.execute(
+            "SELECT COUNT(*) FROM files WHERE scan_root_id = ?", (r2.id,)
+        ).fetchone()[0] == 1
+    indexer.run(rebuild=True, root_id=r1.id)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM files WHERE scan_root_id = ?", (r1.id,)
+        ).fetchone()[0] == 7
+        row = conn.execute(
+            "SELECT filepath FROM files WHERE scan_root_id = ?", (r2.id,)
+        ).fetchone()
+        assert row is not None
+        assert row["filepath"].endswith("only.txt")
+
+
+def test_incomplete_walk_does_not_purge(app_config: AppConfig, tmp_path: Path) -> None:
+    root = tmp_path / "docs"
+    locked = root / "locked"
+    root.mkdir()
+    locked.mkdir()
+    (root / "visible.txt").write_text("ok", encoding="utf-8")
+    (locked / "hidden.txt").write_text("secret", encoding="utf-8")
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(root))
+    indexer = _make_indexer(app_config)
+    indexer.run()
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        before = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        assert before == 2
+
+    real_iter = iter_files
+
+    def blocked_iter(*args, **kwargs):
+        walk_state = kwargs.get("walk_state")
+        for item in real_iter(*args, **kwargs):
+            if item.filepath.endswith("hidden.txt"):
+                continue
+            yield item
+        if walk_state is not None:
+            walk_state.incomplete = True
+            walk_state.skipped_dirs.append(str(locked))
+
+    with mock.patch("app.indexer.indexer.iter_files", side_effect=blocked_iter):
+        stats = indexer.run()
+    assert stats.deleted == 0
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        after = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        assert after == before
+        assert conn.execute(
+            "SELECT id FROM files WHERE filename = ?", ("hidden.txt",)
+        ).fetchone() is not None
 
 
 def test_scandir_backend_default(app_config: AppConfig, sample_docs: Path) -> None:

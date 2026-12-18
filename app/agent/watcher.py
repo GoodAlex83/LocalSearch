@@ -101,20 +101,22 @@ class DebouncedRootWatcher:
         with self._lock:
             self._pending = True
             self._last_event = time.monotonic()
-            if self._timer is not None:
-                self._timer.cancel()
-            self._timer = threading.Timer(self._debounce, self._fire)
-            self._timer.daemon = True
-            self._timer.start()
+            # One timer per burst: later events only refresh the quiet deadline.
+            if self._timer is None:
+                self._timer = threading.Timer(self._debounce, self._fire)
+                self._timer.daemon = True
+                self._timer.start()
 
     def _fire(self) -> None:
         with self._lock:
+            self._timer = None
             if not self._pending:
                 return
-            # Ensure quiet period
+            # Quiet period from the latest event; otherwise wait once more.
             waited = time.monotonic() - self._last_event
             if waited < self._debounce - 0.5:
-                self._timer = threading.Timer(self._debounce - waited, self._fire)
+                remaining = max(0.05, self._debounce - waited)
+                self._timer = threading.Timer(remaining, self._fire)
                 self._timer.daemon = True
                 self._timer.start()
                 return
