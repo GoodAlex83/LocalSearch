@@ -20,7 +20,12 @@ def _run_update_probe() -> int:
     from PySide6.QtWidgets import QApplication, QWidget
 
     from app import __version__
-    from app.update.probe import database_is_available, dump_ready, probe_should_publish, ready_document
+    from app.update.probe import (
+        database_ready_for_probe,
+        dump_ready,
+        probe_should_publish,
+        ready_document,
+    )
 
     expect = os.environ.get("LOCALSEARCH_UPDATE_EXPECT_VERSION", "").strip()
     txn = os.environ.get("LOCALSEARCH_UPDATE_TRANSACTION", "").strip()
@@ -38,7 +43,8 @@ def _run_update_probe() -> int:
     def publish() -> None:
         window_ready = bool(window.winId())
         ipc_ready = bool(txn) and server.listen(f"LocalSearchUpdateProbe-{txn}")
-        db_ready = database_is_available(database)
+        # Older root Updater.exe may omit LOCALSEARCH_UPDATE_DATABASE; resolve from profile.
+        db_ready = database_ready_for_probe(database)
         if not probe_should_publish(
             loop_started=True,
             window_ready=window_ready,

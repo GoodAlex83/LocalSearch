@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from pathlib import Path
 
 
@@ -16,6 +18,48 @@ def probe_should_publish(
 ) -> bool:
     """The ready flag is written only after Qt, a window, IPC, and the database."""
     return bool(loop_started and window_ready and ipc_ready and db_ready)
+
+
+def resolve_probe_database(explicit: str | None = None) -> str:
+    """Database path for the probe. Older Updater.exe may omit the env var."""
+    raw = (explicit or "").strip()
+    if raw and Path(raw).is_file():
+        return raw
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local:
+        return ""
+    cfg = Path(local) / "LocalSearch" / "config.json"
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict):
+            configured = str(data.get("database_path") or "").strip()
+            if configured and Path(configured).is_file():
+                return configured
+    fallback = Path(local) / "LocalSearch" / "data" / "file_cache.db"
+    if fallback.is_file():
+        return str(fallback)
+    return ""
+
+
+def database_ready_for_probe(
+    explicit: str | None = None,
+    *,
+    attempts: int = 8,
+    delay_s: float = 0.05,
+    sleep=time.sleep,
+) -> bool:
+    """True when the profile DB opens, or when no DB file exists yet (fresh install)."""
+    path = resolve_probe_database(explicit)
+    if not path:
+        return True
+    for _ in range(max(1, attempts)):
+        if database_is_available(path):
+            return True
+        sleep(delay_s)
+    return False
 
 
 def ready_document(

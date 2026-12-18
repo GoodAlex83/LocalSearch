@@ -169,6 +169,38 @@ def test_database_check_does_not_create_a_file(tmp_path: Path):
     assert database_is_available(present) is True
 
 
+def test_probe_resolves_database_when_updater_omits_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sqlite3
+
+    from app.update.probe import database_ready_for_probe, resolve_probe_database
+
+    profile = tmp_path / "profile"
+    db = profile / "LocalSearch" / "data" / "file_cache.db"
+    db.parent.mkdir(parents=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("create table files (id integer)")
+    cfg = profile / "LocalSearch" / "config.json"
+    cfg.write_text(
+        json.dumps({"database_path": str(db)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOCALAPPDATA", str(profile))
+    assert resolve_probe_database("") == str(db)
+    assert database_ready_for_probe("", attempts=1, delay_s=0) is True
+    assert database_ready_for_probe(None, attempts=1, delay_s=0) is True
+
+
+def test_probe_allows_missing_database_on_fresh_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.update.probe import database_ready_for_probe
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty-profile"))
+    assert database_ready_for_probe("", attempts=1, delay_s=0) is True
+
+
 def test_failed_probe_restores_previous_slot(tmp_path: Path):
     from app.update.updater_main import restore_previous_activation
 
