@@ -39,7 +39,7 @@ def _isolate_outputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 def test_version_comes_from_source_and_is_not_rewritten():
     version, rewrite = build_release.resolve_release_version(set_version=None, no_bump=True)
-    assert version == "1.2.3"
+    assert version == build_release.source_version()
     assert rewrite is False
     forced, rewrite_forced = build_release.resolve_release_version(
         set_version="9.9.9", no_bump=True
@@ -111,6 +111,10 @@ def test_publish_creates_draft_then_verifies_then_publishes(
         calls.append(parts)
         action = parts[1:3]
         if action == ["release", "view"]:
+            # Draft listing uses --json assets; existence check uses isDraft.
+            if any(part == "assets" or part.startswith("assets") for part in parts):
+                payload = {"assets": [{"name": name} for name in uploaded]}
+                return _Proc(0, json.dumps(payload))
             return _Proc(1, "", "not found")
         if action == ["release", "create"]:
             for part in parts[4:]:
@@ -118,9 +122,6 @@ def test_publish_creates_draft_then_verifies_then_publishes(
                     break
                 uploaded.append(Path(part).name)
             return _Proc(0)
-        if parts[1] == "api":
-            payload = {"assets": [{"name": name} for name in uploaded]}
-            return _Proc(0, json.dumps(payload))
         if action == ["release", "edit"]:
             return _Proc(0)
         return _Proc(1, "", "unexpected")

@@ -438,10 +438,17 @@ def load_previous_signed_manifest(repo: str) -> dict | None:
 
 
 def _list_release_asset_names(repo: str, tag: str) -> set[str]:
-    """Return asset names already present on a release tag (empty if missing)."""
+    """Return asset names on a release tag, including drafts.
+
+    ``GET /releases/tags/{tag}`` 404s for unpublished drafts, so use
+    ``gh release view`` which resolves draft tags by name.
+    """
+    view = _run_gh(["release", "view", tag, "--repo", repo, "--json", "assets"])
+    if view.returncode != 0:
+        return set()
     try:
-        data = _gh_json(["api", f"repos/{repo}/releases/tags/{tag}"])
-    except Exception:  # noqa: BLE001
+        data = json.loads(view.stdout or "{}")
+    except json.JSONDecodeError:
         return set()
     if not isinstance(data, dict):
         return set()
