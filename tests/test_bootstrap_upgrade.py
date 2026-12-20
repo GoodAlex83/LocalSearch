@@ -165,6 +165,44 @@ def test_stale_root_journal_is_reported_and_files_stay(tmp_path: Path):
     assert (root / "Updater.exe").read_bytes() == b"old"
 
 
+def test_root_update_dir_journal_is_detected(tmp_path: Path):
+    from app.update.root_restore import root_restore_reason
+
+    root = tmp_path / "LocalSearch"
+    (root / ".updates").mkdir(parents=True)
+    (root / "Updater.exe").write_bytes(b"old")
+    work = root / "update_deadbeef"
+    work.mkdir(parents=True)
+    (work / "journal.json").write_text(
+        json.dumps({"root_refresh_required": ["Updater.exe"]}),
+        encoding="utf-8",
+    )
+    info = root_restore_reason(root)
+    assert info is not None
+    assert info["files"] == ["Updater.exe"]
+
+
+def test_refreshed_root_files_clear_stale_restore_notice(tmp_path: Path):
+    import os
+
+    from app.update.root_restore import root_restore_reason
+
+    root = tmp_path / "LocalSearch"
+    (root / ".updates").mkdir(parents=True)
+    updater = root / "Updater.exe"
+    updater.write_bytes(b"new")
+    work = root / "update_deadbeef"
+    work.mkdir(parents=True)
+    journal = work / "journal.json"
+    journal.write_text(
+        json.dumps({"root_refresh_required": ["Updater.exe"]}),
+        encoding="utf-8",
+    )
+    j_mtime = journal.stat().st_mtime
+    os.utime(updater, (j_mtime + 10, j_mtime + 10))
+    assert root_restore_reason(root) is None
+
+
 def test_source_tree_does_not_ask_for_reinstall(tmp_path: Path):
     from app.update.root_restore import root_restore_reason
 
