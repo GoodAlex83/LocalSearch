@@ -58,6 +58,21 @@ def acquire_gui_mutex() -> bool:
     return False
 
 
+def release_gui_mutex() -> None:
+    """Release and close the GUI single-instance mutex owned by this process."""
+    global _mutex_handle
+    handle = _mutex_handle
+    _mutex_handle = None
+    if sys.platform != "win32" or not handle:
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.ReleaseMutex(ctypes.c_void_p(handle))
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:  # noqa: BLE001
+        logger.debug("release_gui_mutex failed", exc_info=True)
+
+
 def allow_set_foreground() -> None:
     """Allow another process to take focus (call from tray/hotkey owner)."""
     if sys.platform != "win32":

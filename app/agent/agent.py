@@ -12,12 +12,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction
+from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QMessageBox
 
 from app.agent.autostart import disable_autostart, enable_autostart, is_autostart_enabled
 from app.agent.hotkeys import GlobalHotkey
 from app.agent.watcher import DebouncedRootWatcher
 from app.core import database as db
+from app.gui.single_instance import is_quit_command
 from app.core.config import (
     get_app_data_dir,
     get_lock_path,
@@ -147,6 +149,8 @@ class AgentApp:
         self._start_watcher()
         self._start_usn_poller()
         self._start_update_timer()
+        self._ipc_server: QLocalServer | None = None
+        self._start_ipc_server()
         # Soft delayed first scan after startup (avoid boot storm)
         QTimer.singleShot(15_000, lambda: self.request_scan(force=False))
         # App update check shortly after start (if due)
@@ -624,10 +628,57 @@ class AgentApp:
         self._start_usn_poller()
         self._start_update_timer()
 
+    def _start_ipc_server(self) -> None:
+        try:
+            QLocalServer.removeServer(AGENT_SERVER_NAME)
+            server = QLocalServer(self.app)
+            server.newConnection.connect(self._on_ipc_connection)
+            if server.listen(AGENT_SERVER_NAME):
+                self._ipc_server = server
+            else:
+                logger.warning("Agent IPC listen failed: %s", server.errorString())
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not start agent IPC server", exc_info=True)
+
+    def _on_ipc_connection(self) -> None:
+        server = self._ipc_server
+        if server is None:
+            return
+        while server.hasPendingConnections():
+            sock = server.nextPendingConnection()
+            if sock is None:
+                continue
+            sock.readyRead.connect(lambda s=sock: self._read_ipc(s))
+            sock.disconnected.connect(sock.deleteLater)
+            if sock.bytesAvailable() > 0:
+                self._read_ipc(sock)
+
+    def _read_ipc(self, sock) -> None:
+        data = bytes(sock.readAll())
+        if not data:
+            return
+        if is_quit_command(data):
+            logger.info("Agent QUIT requested via IPC")
+            sock.disconnectFromServer()
+            self.shutdown()
+            return
+        sock.disconnectFromServer()
+
+    def _close_ipc_server(self) -> None:
+        server = getattr(self, "_ipc_server", None)
+        self._ipc_server = None
+        if server is None:
+            return
+        try:
+            server.close()
+        except Exception:  # noqa: BLE001
+            pass
+
     def restart(self) -> None:
         """Quit this agent process and start a fresh one."""
         logger.info("Agent restart requested")
         try:
+            self._close_ipc_server()
             self._hotkey.unregister()
             if self._watcher:
                 self._watcher.stop()
@@ -644,6 +695,7 @@ class AgentApp:
         self.app.quit()
 
     def shutdown(self) -> None:
+        self._close_ipc_server()
         self._hotkey.unregister()
         if self._watcher:
             self._watcher.stop()

@@ -345,10 +345,11 @@ def probe_and_confirm(
     *,
     version: str,
     transaction_id: str,
-    also_start_agent: bool,
+    also_start_agent: bool = False,
     timeout_s: float = 60.0,
 ) -> None:
-    """Start GUI from new slot with probe env; wait for ready file."""
+    """Start GUI from new slot with probe env; wait for ready file, then stop probe."""
+    del also_start_agent
     ready = updates_dir(root) / f"ready-{transaction_id}.flag"
     ready.unlink(missing_ok=True)
     gui = slot_dir / "LocalSearch.exe"
@@ -394,28 +395,6 @@ def probe_and_confirm(
                         proc.kill()
                     except Exception:  # noqa: BLE001
                         pass
-                # Start real GUI without probe flags
-                run_env = env_for_independent_frozen(
-                    extra={
-                        "LOCALSEARCH_INSTALL_ROOT": str(root),
-                        "LOCALSEARCH_SLOT_DIR": str(slot_dir),
-                    },
-                )
-                subprocess.Popen(
-                    [str(gui)],
-                    cwd=str(slot_dir),
-                    env=run_env,
-                    creationflags=create,
-                )
-                if also_start_agent:
-                    agent = slot_dir / "LocalSearchAgent.exe"
-                    if agent.is_file():
-                        subprocess.Popen(
-                            [str(agent)],
-                            cwd=str(slot_dir),
-                            env=run_env,
-                            creationflags=create,
-                        )
                 return
         if proc.poll() is not None:
             raise RuntimeError(f"probe process exited early: {proc.returncode}")
@@ -425,6 +404,45 @@ def probe_and_confirm(
     except Exception:  # noqa: BLE001
         pass
     raise RuntimeError("probe timed out")
+
+
+def launch_updated_app(
+    root: Path,
+    slot_dir: Path,
+    *,
+    also_start_agent: bool,
+) -> None:
+    """Close running GUI/agent cleanly, then open the confirmed slot."""
+    from app.update.ipc import request_graceful_shutdown
+    from app.update.pyi_env import env_for_independent_frozen
+
+    agent_was_running = request_graceful_shutdown(
+        root, stop_agent=True, timeout_s=8.0
+    )
+    create = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    run_env = env_for_independent_frozen(
+        extra={
+            "LOCALSEARCH_INSTALL_ROOT": str(root),
+            "LOCALSEARCH_SLOT_DIR": str(slot_dir),
+        },
+    )
+    gui = slot_dir / "LocalSearch.exe"
+    if gui.is_file():
+        subprocess.Popen(
+            [str(gui)],
+            cwd=str(slot_dir),
+            env=run_env,
+            creationflags=create,
+        )
+    if also_start_agent or agent_was_running:
+        agent = slot_dir / "LocalSearchAgent.exe"
+        if agent.is_file():
+            subprocess.Popen(
+                [str(agent)],
+                cwd=str(slot_dir),
+                env=run_env,
+                creationflags=create,
+            )
 
 
 _PRE_CONFIRM = {
@@ -635,11 +653,23 @@ def run_install(args: argparse.Namespace) -> int:
             assemble_slot_from_partial(plan, local_root=local_root, blobs=blobs, slot_dir=slot_dir)
 
         # Root EXEs and root _internal stay in place. The running Updater must
-        # not replace itself. A newer root kit is installed by the GitHub installer.
+        # not replace itself. Only require the GitHub installer when the
+        # bootstrap protocol changed or a root executable is actually missing.
         changed = root_components_to_refresh(
             root, plan.manifest.get("bootstrap_files") or []
         )
-        if changed:
+        protocol = int((plan.manifest or {}).get("bootstrap_protocol") or 1)
+        missing_root = [
+            name
+            for name in (
+                "LocalSearch.exe",
+                "LocalSearchAgent.exe",
+                "LocalSearchIndexer.exe",
+                "Updater.exe",
+            )
+            if not (root / name).is_file()
+        ]
+        if changed and (protocol > 1 or missing_root):
             journal["root_refresh_required"] = changed
             from app.update.update_channel import resolve_installer_object_url
 
@@ -736,6 +766,14 @@ def run_install(args: argparse.Namespace) -> int:
                 shutil.rmtree(blob_dir)
 
         finalize_confirmed(_confirm, _cleanup)
+        try:
+            launch_updated_app(
+                root,
+                slot_dir,
+                also_start_agent=bool(args.also_start_agent),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to relaunch updated app", exc_info=True)
         return 0
     except Exception as exc:  # noqa: BLE001
         logger.exception("Update failed")

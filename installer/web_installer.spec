@@ -12,7 +12,14 @@ a = Analysis(
     pathex=[".."],
     binaries=[],
     datas=[],
-    hiddenimports=tk_hidden + ["app", "app.update", "app.update.update_channel"],
+    hiddenimports=tk_hidden
+    + [
+        "app",
+        "app.update",
+        "app.update.ipc",
+        "app.update.update_channel",
+        "app.utils.windows_utils",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

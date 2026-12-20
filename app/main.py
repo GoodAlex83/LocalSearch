@@ -115,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     from app.gui.single_instance import (
         SingleInstanceServer,
         ensure_single_gui_instance,
+        release_gui_mutex,
     )
     from app.gui.spotlight_overlay import SpotlightOverlay
     from app.gui.styles import apply_config_appearance, watch_system_theme
@@ -162,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     server = SingleInstanceServer(app)
     server.start()
     server.show_requested.connect(on_show_requested)
-    server.quit_requested.connect(app.quit)
+    server.quit_requested.connect(window.force_quit)
 
     # First-run / direct launch: full window. Hotkey/--show: compact overlay.
     if not config.first_run_completed:
@@ -175,7 +176,10 @@ def main(argv: list[str] | None = None) -> int:
         window.show()
         window.raise_and_focus()
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        release_gui_mutex()
 
 
 if __name__ == "__main__":

@@ -247,7 +247,22 @@ def prompt_and_apply_update(
             if box.clickedButton() is now_btn:
                 from PySide6.QtWidgets import QApplication
 
-                QApplication.instance().quit()
+                from app.gui.single_instance import release_gui_mutex
+                from app.utils.windows_utils import start_agent_process, start_gui_process
+
+                release_gui_mutex()
+                try:
+                    start_gui_process(show=False)
+                except OSError:
+                    logger.exception("Failed to restart GUI after update")
+                if also_start_agent:
+                    try:
+                        start_agent_process()
+                    except OSError:
+                        logger.exception("Failed to restart agent after update")
+                app = QApplication.instance()
+                if app is not None:
+                    app.quit()
             else:
                 del later_btn
             return

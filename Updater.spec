@@ -11,6 +11,8 @@ a = Analysis(
         ("app/update/public_key.pem", "app/update"),
     ],
     hiddenimports=[
+        "app.update.ipc",
+        "app.utils.windows_utils",
         "cryptography",
         "cryptography.hazmat",
         "cryptography.hazmat.primitives",

@@ -424,3 +424,115 @@ def test_bootstrap_list_includes_root_internal_without_a_new_field(tmp_path: Pat
     trusted = validate_manifest_structure(manifest)
     assert "installer_components" not in trusted
     assert trusted["bootstrap_files"][0]["path"] == "_internal/python311.dll"
+
+
+def test_send_local_quit_reaches_qt_local_server():
+    import os
+    import threading
+    import time
+
+    if os.name != "nt":
+        pytest.skip("Windows named pipe IPC")
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtNetwork import QLocalServer
+    from PySide6.QtWidgets import QApplication
+
+    from app.gui.single_instance import is_quit_command
+    from app.update.ipc import send_local_quit
+
+    app = QApplication.instance() or QApplication([])
+    name = f"LocalSearchQuitTest-{os.getpid()}-{time.time_ns()}"
+    QLocalServer.removeServer(name)
+    server = QLocalServer()
+    assert server.listen(name)
+    received: list[bool] = []
+
+    def on_conn() -> None:
+        while server.hasPendingConnections():
+            sock = server.nextPendingConnection()
+            if sock is None:
+                continue
+            sock.waitForReadyRead(1000)
+            data = bytes(sock.readAll())
+            if is_quit_command(data):
+                received.append(True)
+            sock.disconnectFromServer()
+
+    server.newConnection.connect(on_conn)
+    sent: list[bool] = []
+
+    def sender() -> None:
+        sent.append(send_local_quit(name, timeout_ms=2000))
+
+    thread = threading.Thread(target=sender, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not received:
+        app.processEvents()
+        time.sleep(0.01)
+    thread.join(timeout=2)
+    server.close()
+    assert sent == [True]
+    assert received == [True]
+
+
+def test_launch_updated_app_closes_old_then_starts_new_gui_and_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.update import updater_main
+
+    root = tmp_path / "LocalSearch"
+    slot = root / ".updates" / "slots" / "1.2.8"
+    slot.mkdir(parents=True)
+    gui = slot / "LocalSearch.exe"
+    agent = slot / "LocalSearchAgent.exe"
+    gui.write_bytes(b"gui")
+    agent.write_bytes(b"agent")
+
+    order: list[tuple[str, object]] = []
+
+    def fake_shutdown(target_root, *, stop_agent=True, timeout_s=8.0):
+        order.append(("shutdown", (target_root, stop_agent)))
+        return True
+
+    def fake_popen(argv, **kwargs):
+        order.append(("popen", list(argv)))
+
+        class _Proc:
+            pass
+
+        return _Proc()
+
+    monkeypatch.setattr("app.update.ipc.request_graceful_shutdown", fake_shutdown)
+    monkeypatch.setattr(updater_main.subprocess, "Popen", fake_popen)
+
+    updater_main.launch_updated_app(root, slot, also_start_agent=False)
+    assert order[0][0] == "shutdown"
+    assert order[1] == ("popen", [str(gui)])
+    assert order[2] == ("popen", [str(agent)])
+
+
+def test_installer_sends_graceful_quit_when_exe_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import installer.web_installer as inst
+
+    state = {"locked": True, "quit_calls": 0}
+    run_calls: list[object] = []
+
+    def fake_locked(_path: str) -> bool:
+        return state["locked"]
+
+    def fake_quit(name: str, *, timeout_ms: int = 1000) -> bool:
+        state["quit_calls"] += 1
+        state["locked"] = False
+        return True
+
+    monkeypatch.setattr(inst, "_exe_is_locked", fake_locked)
+    monkeypatch.setattr(inst, "_run_hidden", lambda *a, **k: run_calls.append(a))
+    monkeypatch.setattr("app.update.ipc.send_local_quit", fake_quit)
+
+    inst._kill_app_processes(str(tmp_path))
+    assert state["quit_calls"] >= 1
+    assert run_calls == []

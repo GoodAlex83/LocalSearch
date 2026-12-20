@@ -301,9 +301,23 @@ def _kill_app_processes(target_dir: str | None = None) -> None:
     """Do not stop processes by image name or by a Python command line.
 
     Another copy and unrelated Python programs must keep running. If this
-    install's executable is still open, ask the user to close it and retry.
+    install's executable is still open, ask it to quit gracefully over IPC
+    before asking the user to close it manually.
     """
     exe_path = os.path.join(target_dir or default_install_dir(), EXE_NAME)
+    if _exe_is_locked(exe_path):
+        try:
+            from app.update.ipc import AGENT_SERVER_NAME, GUI_SERVER_NAME, send_local_quit
+
+            sent_gui = send_local_quit(GUI_SERVER_NAME)
+            sent_agent = send_local_quit(AGENT_SERVER_NAME)
+            sent = bool(sent_gui or sent_agent)
+        except Exception:  # noqa: BLE001
+            sent = False
+        if sent:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and _exe_is_locked(exe_path):
+                time.sleep(0.1)
     if _exe_is_locked(exe_path):
         raise PermissionError(
             f"{exe_path} ще відкритий. Закрийте LocalSearch і повторіть встановлення."

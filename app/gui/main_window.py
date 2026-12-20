@@ -928,7 +928,8 @@ class MainWindow(QMainWindow):
                 self,
                 self.config,
                 manifest,
-                also_start_agent=_agent_lock_present(),
+                also_start_agent=_agent_lock_present()
+                or bool(getattr(self.config, "agent_autostart", False)),
             )
             if not accepted and version:
                 self._dismissed_update_version = version
@@ -971,7 +972,8 @@ class MainWindow(QMainWindow):
                 self,
                 self.config,
                 manifest,
-                also_start_agent=_agent_lock_present(),
+                also_start_agent=_agent_lock_present()
+                or bool(getattr(self.config, "agent_autostart", False)),
             )
             if not accepted and version:
                 self._dismissed_update_version = version
@@ -1004,10 +1006,31 @@ class MainWindow(QMainWindow):
 
     def force_quit(self) -> None:
         self._force_quit = True
-        QApplication.instance().quit()
+        overlay = getattr(self, "spotlight_overlay", None)
+        if overlay is not None:
+            try:
+                overlay.hide()
+                overlay.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 def _agent_lock_present() -> bool:
     from app.core.config import get_app_data_dir
+    from app.utils.windows_utils import is_pid_alive
 
-    return (get_app_data_dir() / "agent.lock").exists()
+    path = get_app_data_dir() / "agent.lock"
+    if not path.is_file():
+        return False
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip() or "0")
+    except (OSError, ValueError):
+        return False
+    return pid > 0 and is_pid_alive(pid)
