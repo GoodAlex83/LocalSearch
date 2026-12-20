@@ -192,3 +192,16 @@ def test_version_json_schema():
     assert "version" in data
     assert data.get("installer") == "LocalSearch_Installer.exe"
     assert isinstance(data.get("history"), list)
+
+
+def test_download_http_file_rejects_non_https(tmp_path: Path) -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        uc.download_http_file("http://example.com/a.zip", str(tmp_path / "a.zip"))
+
+
+def test_ps_single_quote_escapes_apostrophes() -> None:
+    from app.update.updater import _ps_single_quote
+
+    assert _ps_single_quote(r"C:\Users\O'Brien\app") == r"C:\Users\O''Brien\app"

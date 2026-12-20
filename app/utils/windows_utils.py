@@ -8,6 +8,31 @@ import sys
 from pathlib import Path
 
 
+def is_pid_alive(pid: int | None) -> bool:
+    """Return True if a process with *pid* is currently running (STILL_ACTIVE on Windows)."""
+    if not pid or pid <= 0:
+        return False
+    target = int(pid)
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = kernel32.OpenProcess(0x1000, False, target)
+        if not handle:
+            return False
+        exit_code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        kernel32.CloseHandle(handle)
+        # STILL_ACTIVE = 259
+        return bool(ok) and exit_code.value == 259
+    try:
+        os.kill(target, 0)
+        return True
+    except OSError:
+        return False
+
+
 def open_file(filepath: str) -> None:
     """Open file with the default associated application."""
     path = Path(filepath)

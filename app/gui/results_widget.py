@@ -32,14 +32,19 @@ from app.utils.file_icons import pixmap_for
 from app.utils.file_utils import format_size, format_timestamp
 
 
-def highlight_html(text: str, terms: list[str] | None = None) -> str:
-    """Escape text and emphasize FTS markers or the user's own words."""
+def highlight_html(
+    text: str,
+    terms: list[str] | None = None,
+    *,
+    fts_markers: bool = False,
+) -> str:
+    """Escape text and emphasize FTS markers (when requested) or the user's own words."""
     fg, bg = highlight_style()
     mark = (
         f'<b style="color:{fg}; background-color:{bg}; '
         f'padding:0 2px; border-radius:2px;">'
     )
-    if "«" in text and "»" in text:
+    if fts_markers and "«" in text and "»" in text:
         escaped = html_lib.escape(text)
         return re.sub(r"«([^»]+)»", mark + r"\1</b>", escaped)
     escaped = html_lib.escape(text)
@@ -127,7 +132,11 @@ class ResultItemWidget(QWidget):
 
         if result.snippet:
             snip = QLabel(
-                highlight_html(result.snippet.replace("\n", " "), highlight_terms)
+                highlight_html(
+                    result.snippet.replace("\n", " "),
+                    highlight_terms,
+                    fts_markers=True,
+                )
             )
             snip.setObjectName("resultSnippet")
             snip.setTextFormat(Qt.TextFormat.RichText)
@@ -417,7 +426,7 @@ class ResultsWidget(QWidget):
             return
         row = self.list.currentRow()
         if row < 0:
-            row = 0
+            row = 0 if delta >= 0 else self.list.count() - 1
         else:
             row = row + delta
         # Skip section headers
@@ -427,8 +436,13 @@ class ResultsWidget(QWidget):
                 self.list.setCurrentRow(row)
                 return
             row += 1 if delta >= 0 else -1
-        # Clamp to nearest valid
-        for r in range(self.list.count()):
+        # Clamp to nearest valid (bottom when moving down, top when moving up)
+        indices = (
+            range(self.list.count() - 1, -1, -1)
+            if delta > 0
+            else range(self.list.count())
+        )
+        for r in indices:
             item = self.list.item(r)
             if isinstance(item.data(Qt.ItemDataRole.UserRole), SearchResult):
                 self.list.setCurrentRow(r)

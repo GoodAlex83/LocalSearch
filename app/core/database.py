@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -59,7 +60,6 @@ CREATE TABLE IF NOT EXISTS files (
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_filename ON files(filename);
-CREATE INDEX IF NOT EXISTS idx_files_filepath ON files(filepath);
 CREATE INDEX IF NOT EXISTS idx_files_extension ON files(extension);
 CREATE INDEX IF NOT EXISTS idx_files_document_type ON files(document_type);
 CREATE INDEX IF NOT EXISTS idx_files_modified_time ON files(modified_time);
@@ -209,6 +209,29 @@ def record_file_open(conn: sqlite3.Connection, file_id: int) -> None:
         """,
         (file_id, now),
     )
+
+
+def record_file_open_safe(db_path: Path | str, file_id: int) -> bool:
+    """Persist open_stats without raising on transient SQLite or OS errors."""
+    try:
+        with db_connection(db_path) as conn:
+            record_file_open(conn, file_id)
+        return True
+    except (sqlite3.Error, OSError):
+        logger.debug("Could not record open_stats for file_id=%s", file_id, exc_info=True)
+        return False
+
+
+def record_file_open_async(db_path: Path | str, file_id: int) -> threading.Thread:
+    """Record open_stats on a background daemon thread so UI opens never block."""
+    thread = threading.Thread(
+        target=record_file_open_safe,
+        args=(db_path, file_id),
+        daemon=True,
+        name="RecordFileOpen",
+    )
+    thread.start()
+    return thread
 
 
 def open_counts(conn: sqlite3.Connection, file_ids: Sequence[int]) -> dict[int, int]:

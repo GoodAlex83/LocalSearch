@@ -27,8 +27,18 @@ def find_arke_exe(explicit: str | None = None, *, localappdata: Path | None = No
 def open_request(target: str, *, new_tab: bool = False) -> dict:
     """A file is its parent folder plus the file name. A folder is the folder itself."""
     path = Path(target)
-    if path.suffix:
-        body: dict = {"v": 1, "cmd": "open", "path": str(path.parent), "select": [path.name]}
+    try:
+        is_dir = path.is_dir()
+    except OSError:
+        is_dir = False
+    try:
+        is_file = path.is_file()
+    except OSError:
+        is_file = False
+    if is_dir:
+        body: dict = {"v": 1, "cmd": "open", "path": str(path)}
+    elif is_file or path.suffix:
+        body = {"v": 1, "cmd": "open", "path": str(path.parent), "select": [path.name]}
     else:
         body = {"v": 1, "cmd": "open", "path": str(path)}
     if new_tab:
@@ -75,7 +85,10 @@ def call_arke(exe: Path, request: dict, *, timeout: float = 5.0, run=None) -> di
 
 def commands_supported(exe: Path, *, run=None) -> bool:
     """Remember the commands probe until the executable changes."""
-    stamp = exe.stat().st_mtime
+    try:
+        stamp = exe.stat().st_mtime
+    except OSError:
+        return False
     cached = _COMMANDS.get(str(exe))
     if cached is not None and cached[0] == stamp:
         return cached[1]

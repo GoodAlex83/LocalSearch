@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+
+from app.utils.file_utils import should_exclude_dir, should_exclude_file
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +27,21 @@ class DebouncedRootWatcher:
         *,
         debounce_seconds: float = 45.0,
         on_change: Callable[..., None] | None = None,
+        max_paths: int = 500,
+        excluded_directories: list[str] | None = None,
+        excluded_extensions: list[str] | None = None,
+        excluded_patterns: list[str] | None = None,
     ) -> None:
         self._roots = [str(Path(r)) for r in roots if r]
         self._debounce = max(5.0, float(debounce_seconds))
         self._on_change = on_change
+        self._max_paths = max(1, int(max_paths))
+        self._excluded_directories = list(excluded_directories or [])
+        self._excluded_extensions = list(excluded_extensions or [])
+        self._excluded_patterns = list(excluded_patterns or [])
         self._lock = threading.Lock()
         self._changed_paths: set[str] = set()
+        self._overflow = False
         self._pending = False
         self._last_event = 0.0
         self._observer = None
@@ -57,12 +69,14 @@ class DebouncedRootWatcher:
                 ):
                     return
                 src = getattr(event, "src_path", None)
+                recorded = False
                 if src:
-                    watcher._record_path(src)
+                    recorded = watcher._record_path(src) or recorded
                 dest = getattr(event, "dest_path", None)
                 if dest:
-                    watcher._record_path(dest)
-                watcher._signal()
+                    recorded = watcher._record_path(dest) or recorded
+                if recorded:
+                    watcher._signal()
 
         observer = Observer()
         handler = Handler()
@@ -89,11 +103,48 @@ class DebouncedRootWatcher:
         )
         return True
 
-    def _record_path(self, path: str) -> None:
-        if self._stopped:
-            return
+    def _is_excluded(self, raw_path: str) -> bool:
+        path = Path(raw_path)
+        if self._excluded_directories:
+            rel_parts: tuple[str, ...] | None = None
+            norm_path = os.path.normcase(os.path.normpath(str(path)))
+            for root in self._roots:
+                norm_root = os.path.normcase(os.path.normpath(root))
+                prefix = norm_root.rstrip("\\/") + os.sep
+                if norm_path == norm_root:
+                    rel_parts = ()
+                    break
+                if norm_path.startswith(prefix):
+                    rel = os.path.normpath(str(path))[len(prefix) :]
+                    rel_parts = Path(rel).parts
+                    break
+            parts_to_check = rel_parts if rel_parts is not None else path.parts
+            for part in parts_to_check:
+                if should_exclude_dir(part, self._excluded_directories):
+                    return True
+        if self._excluded_extensions or self._excluded_patterns:
+            if should_exclude_file(
+                path.name,
+                path.suffix.lower(),
+                excluded_extensions=self._excluded_extensions,
+                excluded_patterns=self._excluded_patterns,
+            ):
+                return True
+        return False
+
+    def _record_path(self, path: str) -> bool:
+        if self._stopped or self._is_excluded(path):
+            return False
+        norm = str(Path(path))
         with self._lock:
-            self._changed_paths.add(str(Path(path)))
+            if self._overflow:
+                return True
+            if len(self._changed_paths) >= self._max_paths:
+                self._overflow = True
+                self._changed_paths.clear()
+                return True
+            self._changed_paths.add(norm)
+            return True
 
     def _signal(self) -> None:
         if self._stopped:
@@ -121,8 +172,13 @@ class DebouncedRootWatcher:
                 self._timer.start()
                 return
             self._pending = False
-            paths = set(self._changed_paths)
-            self._changed_paths.clear()
+            if self._overflow:
+                self._overflow = False
+                self._changed_paths.clear()
+                paths: set[str] | None = None
+            else:
+                paths = set(self._changed_paths)
+                self._changed_paths.clear()
 
         if self._on_change and not self._stopped:
             try:

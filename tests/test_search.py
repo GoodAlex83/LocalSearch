@@ -320,3 +320,62 @@ def test_ukrainian_name_and_exclusion(app_config: AppConfig, tmp_path: Path) -> 
         hits = engine.search("звіт -чернетка")
         assert any(r.filename == "звіт.txt" for r in hits)
         assert all(r.filename != "чернетка.txt" for r in hits)
+
+
+def test_search_filename_fast_respects_path_prefix(app_config: AppConfig, tmp_path: Path) -> None:
+    root = tmp_path / "fast_scope"
+    dir_a = root / "dir_a"
+    dir_b = root / "dir_b"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    (dir_a / "report_q1.txt").write_text("alpha", encoding="utf-8")
+    (dir_b / "report_q1.txt").write_text("beta", encoding="utf-8")
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn, min_chars=2)
+        page = engine.search_filename_fast("report", path_prefix=str(dir_a), limit=20)
+        assert len(page.results) == 1
+        assert str(dir_a) in page.results[0].filepath
+        assert str(dir_b) not in page.results[0].filepath
+
+
+def test_everywhere_preserves_bm25_order_over_mtime(app_config: AppConfig, tmp_path: Path) -> None:
+    import os
+
+    root = tmp_path / "bm25_order"
+    root.mkdir()
+    dense = root / "older_dense.txt"
+    sparse = root / "newer_sparse.txt"
+    dense.write_text(" ".join(["квант"] * 15), encoding="utf-8")
+    sparse.write_text("квант " + " ".join(["інше"] * 200), encoding="utf-8")
+    os.utime(dense, (1_600_000_000, 1_600_000_000))
+    os.utime(sparse, (1_700_000_000, 1_700_000_000))
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn, min_chars=2)
+        results = engine.search("квант", mode=SearchMode.EVERYWHERE, limit=10)
+        names = [r.filename for r in results]
+        assert names.index("older_dense.txt") < names.index("newer_sparse.txt")
+
+
+def test_ext_filter_supports_multiple_semicolon_extensions(
+    app_config: AppConfig, tmp_path: Path
+) -> None:
+    from app.core.search_engine import parse_search_query
+
+    parsed = parse_search_query("ext:pdf;docx")
+    assert parsed.ext == "pdf"
+    assert parsed.exts == ("pdf", "docx")
+
+    root = tmp_path / "multi_ext"
+    root.mkdir()
+    (root / "a.txt").write_text("hello multi ext", encoding="utf-8")
+    (root / "b.md").write_text("hello multi ext", encoding="utf-8")
+    (root / "c.log").write_text("hello multi ext", encoding="utf-8")
+    _index(app_config, root)
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        engine = SearchEngine(conn, min_chars=2)
+        with_text = engine.search("hello ext:txt;md", mode=SearchMode.EVERYWHERE, limit=10)
+        assert {r.filename for r in with_text} == {"a.txt", "b.md"}
+        filter_only = engine.search("ext:txt;md", mode=SearchMode.EVERYWHERE, limit=10)
+        assert {r.filename for r in filter_only} == {"a.txt", "b.md"}

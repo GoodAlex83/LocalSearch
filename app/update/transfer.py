@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import subprocess
 import time
@@ -12,6 +13,8 @@ from pathlib import Path
 
 from app.update.hashing import sha256_file
 from app.update.update_channel import HTTP_USER_AGENT
+
+CHUNK_SIZE = 256 * 1024
 
 
 class MissingBlob(RuntimeError):
@@ -84,6 +87,50 @@ def urllib_fetch(url: str, have: int) -> tuple[int, bytes, dict]:
         return int(exc.code), b"", hdrs
 
 
+def _urllib_stream_to_part(
+    url: str,
+    have: int,
+    part: Path,
+    *,
+    size: int,
+    on_progress=None,
+    chunk_size: int | None = None,
+) -> tuple[int, dict, bool]:
+    """Stream HTTP body directly to part file; return (status, headers, wrote)."""
+    eff_chunk = CHUNK_SIZE if chunk_size is None else chunk_size
+    headers = {"User-Agent": HTTP_USER_AGENT, "Accept": "*/*"}
+    if have > 0:
+        headers["Range"] = f"bytes={have}-"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            resp_headers = dict(resp.headers.items())
+            if status not in {200, 206}:
+                return status, resp_headers, False
+            mode = "ab" if status == 206 and have else "wb"
+            written = have if mode == "ab" else 0
+            if on_progress and written > 0:
+                on_progress(min(written, size), size)
+            with part.open(mode) as handle:
+                while True:
+                    chunk = resp.read(eff_chunk)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    written += len(chunk)
+                    if on_progress:
+                        on_progress(min(written, size), size)
+                    if size > 0 and written > size + eff_chunk:
+                        break
+            return status, resp_headers, True
+    except urllib.error.HTTPError as exc:
+        hdrs = dict(exc.headers.items()) if exc.headers is not None else {}
+        return int(exc.code), hdrs, False
+    except (OSError, http.client.HTTPException):
+        return 0, {}, False
+
+
 def _unpack_fetch(result) -> tuple[int, bytes, dict]:
     if len(result) == 2:
         status, body = result
@@ -98,15 +145,19 @@ def download_verified(
     *,
     size: int,
     sha256: str,
-    fetch=urllib_fetch,
+    fetch=None,
     sleep=time.sleep,
     attempts: int = 4,
+    on_progress=None,
+    chunk_size: int | None = None,
 ) -> None:
     """Download to dest.part and publish dest only after the hash matches."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     expected = sha256.lower()
     if dest.is_file() and dest.stat().st_size == size and sha256_file(dest).lower() == expected:
+        if on_progress:
+            on_progress(size, size)
         return
     part = Path(str(dest) + ".part")
     rate_limited_once = False
@@ -115,10 +166,22 @@ def download_verified(
         if have > size:
             part.unlink(missing_ok=True)
             have = 0
-        try:
-            status, body, headers = _unpack_fetch(fetch(url, have))
-        except OSError:
-            status, body, headers = 0, b"", {}
+        wrote = False
+        body = b""
+        if fetch is None or fetch is urllib_fetch:
+            status, headers, wrote = _urllib_stream_to_part(
+                url,
+                have,
+                part,
+                size=size,
+                on_progress=on_progress,
+                chunk_size=chunk_size,
+            )
+        else:
+            try:
+                status, body, headers = _unpack_fetch(fetch(url, have))
+            except OSError:
+                status, body, headers = 0, b"", {}
         if status == 404:
             raise MissingBlob(url)
         if status == 403:
@@ -138,13 +201,17 @@ def download_verified(
                 raise RuntimeError(f"Завантаження зупинено, код {status}")
             sleep(pause)
             continue
-        mode = "ab" if status == 206 and have else "wb"
-        with part.open(mode) as handle:
-            handle.write(body)
-        if part.stat().st_size != size:
+        if not wrote:
+            mode = "ab" if status == 206 and have else "wb"
+            with part.open(mode) as handle:
+                handle.write(body)
+            if on_progress:
+                on_progress(min(part.stat().st_size, size), size)
+        if not part.is_file() or part.stat().st_size != size:
+            cur_size = part.stat().st_size if part.is_file() else 0
             pause = pause_after(0, attempt)
             if attempt + 1 == attempts:
-                raise RuntimeError(f"Неповне завантаження {part.stat().st_size} із {size}")
+                raise RuntimeError(f"Неповне завантаження {cur_size} із {size}")
             if pause:
                 sleep(pause)
             continue

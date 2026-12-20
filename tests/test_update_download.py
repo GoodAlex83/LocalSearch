@@ -264,3 +264,107 @@ def test_updater_launch_failure_is_not_success():
             start_updater_process(["Updater.exe"])
     finally:
         transfer.subprocess.Popen = original
+
+
+def test_download_verified_streams_chunks_and_reports_progress(tmp_path, monkeypatch) -> None:
+    import io
+
+    payload = b"0123456789abcdef" * 5
+    digest = hashlib.sha256(payload).hexdigest()
+    dest = tmp_path / "streamed.bin"
+    seen: list[int] = []
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Length": str(len(payload))}
+
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self, n=None):
+            if n is None or n <= 0:
+                raise AssertionError("Expected positive chunk size for streaming read")
+            return self._buf.read(n)
+
+    monkeypatch.setattr(
+        "app.update.transfer.urllib.request.urlopen",
+        lambda _req, timeout=120: FakeResp(payload),
+    )
+
+    download_verified(
+        url="https://example.invalid/stream.bin",
+        dest=dest,
+        size=len(payload),
+        sha256=digest,
+        chunk_size=16,
+        on_progress=lambda cur, _total: seen.append(cur),
+    )
+    assert dest.read_bytes() == payload
+    assert len(seen) >= 4
+    assert seen == sorted(seen)
+    assert seen[-1] == len(payload)
+
+
+def test_download_plan_files_emits_incremental_progress(tmp_path, monkeypatch) -> None:
+    import io
+
+    import app.update.transfer as transfer
+
+    payload = b"A" * 1024
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(transfer, "CHUNK_SIZE", 128)
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Length": str(len(payload))}
+
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self, n=None):
+            if n is None or n <= 0:
+                raise AssertionError("Expected positive chunk size")
+            return self._buf.read(n)
+
+    monkeypatch.setattr(
+        "app.update.transfer.urllib.request.urlopen",
+        lambda _req, timeout=120: FakeResp(payload),
+    )
+
+    plan = UpdatePlan(
+        version="1.2.5",
+        mode="partial",
+        manifest={},
+        to_fetch=[
+            FileNeed(
+                path="app.bin",
+                size=len(payload),
+                sha256=digest,
+                url="https://example.invalid/app.bin",
+                reason="missing",
+            )
+        ],
+        download_bytes=len(payload),
+    )
+    percents: list[int] = []
+    download_plan_files(
+        plan,
+        tmp_path / "work",
+        on_progress=lambda _phase, pct, _msg, _cur, _total: percents.append(pct),
+    )
+    intermediate = [p for p in percents if 5 < p < 74]
+    assert len(intermediate) >= 2
+    assert percents[-1] == 74
+    assert (tmp_path / "work" / "blobs" / digest).read_bytes() == payload

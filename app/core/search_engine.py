@@ -150,6 +150,7 @@ class ParsedQuery:
 
     text: str
     ext: str | None = None
+    exts: tuple[str, ...] = ()
     path_contains: str | None = None
     min_size: int | None = None
     max_size: int | None = None
@@ -259,6 +260,7 @@ def parse_search_query(raw: str) -> ParsedQuery:
 
     protected = _QUOTED_RE.sub(_hold, text)
     ext: str | None = None
+    exts: tuple[str, ...] = ()
     path_contains: str | None = None
     min_size: int | None = None
     max_size: int | None = None
@@ -267,7 +269,7 @@ def parse_search_query(raw: str) -> ParsedQuery:
     type_alias: str | None = None
 
     def _apply(match: re.Match[str]) -> str:
-        nonlocal ext, path_contains, min_size, max_size, modified_from, modified_to, type_alias
+        nonlocal ext, exts, path_contains, min_size, max_size, modified_from, modified_to, type_alias
         key = match.group("key").lower()
         value = match.group("val").strip()
         if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
@@ -275,8 +277,14 @@ def parse_search_query(raw: str) -> ParsedQuery:
         if not value:
             return " "
         if key == "ext":
-            # First extension if user writes pdf;docx — keep primary for exact filter
-            ext = value.lower().split(";")[0].lstrip(".")
+            parts = [
+                p.strip().lower().lstrip(".")
+                for p in value.split(";")
+                if p.strip().lstrip(".")
+            ]
+            if parts:
+                exts = tuple(dict.fromkeys(parts))
+                ext = exts[0]
         elif key == "path":
             path_contains = value
         elif key == "size":
@@ -302,6 +310,7 @@ def parse_search_query(raw: str) -> ParsedQuery:
     return ParsedQuery(
         text=cleaned,
         ext=ext,
+        exts=exts,
         path_contains=path_contains,
         min_size=min_size,
         max_size=max_size,
@@ -504,6 +513,7 @@ class SearchEngine:
         *,
         document_type: str = "all",
         limit: int = 20,
+        path_prefix: str | None = None,
     ) -> SearchPage:
         """Quick filename-only pass for progressive EVERYWHERE UI (no similar)."""
         return self.search_page(
@@ -513,6 +523,7 @@ class SearchEngine:
             limit=limit,
             offset=0,
             include_similar=False,
+            path_prefix=path_prefix,
         )
 
     def search_page(
@@ -536,7 +547,7 @@ class SearchEngine:
             parsed = replace(parsed, path_contains=path_prefix.rstrip("\\/"))
         if parsed.type_alias and document_type == "all":
             document_type = parsed.type_alias
-        if parsed.ext and document_type == "all":
+        if parsed.ext and len(parsed.exts) <= 1 and document_type == "all":
             from app.core.models import document_type_for_extension
 
             inferred = document_type_for_extension("." + parsed.ext).value
@@ -660,10 +671,16 @@ class SearchEngine:
         parts: list[str] = []
         params: list[object] = []
         parsed = parsed or ParsedQuery(text="")
-        if parsed.ext:
-            norm_ext = parsed.ext if parsed.ext.startswith(".") else f".{parsed.ext}"
-            parts.append("lower(f.extension) = lower(?)")
-            params.append(norm_ext)
+        ext_list = parsed.exts if parsed.exts else ((parsed.ext,) if parsed.ext else ())
+        if ext_list:
+            norm_exts = [e if e.startswith(".") else f".{e}" for e in ext_list]
+            if len(norm_exts) == 1:
+                parts.append("lower(f.extension) = lower(?)")
+                params.append(norm_exts[0])
+            else:
+                placeholders = ",".join("?" * len(norm_exts))
+                parts.append(f"lower(f.extension) IN ({placeholders})")
+                params.extend(e.lower() for e in norm_exts)
 
         alias = (parsed.type_alias or "").lower()
         if alias == "image":
@@ -783,6 +800,7 @@ class SearchEngine:
         ]
 
         rows = self._conn.execute(sql, params).fetchall()
+        bm25_by_id = {int(r["id"]): float(r["bm25_score"] or 0.0) for r in rows}
         results = [_row_to_result(r) for r in rows]
 
         if mode == SearchMode.EVERYWHERE:
@@ -797,6 +815,7 @@ class SearchEngine:
             results.sort(
                 key=lambda r: (
                     _result_rank_bucket(r, query),
+                    bm25_by_id.get(r.id, 0.0),
                     -int(r.modified_time or 0),
                     int(r.id),
                 )

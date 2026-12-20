@@ -100,3 +100,18 @@ def test_timeout_is_reported(tmp_path):
     reply = call_arke(exe, {"v": 1, "cmd": "open"}, run=run)
     assert reply["code"] == "timeout"
     assert reply["ok"] is False
+
+
+def test_open_request_treats_dotted_directory_as_folder(tmp_path: Path) -> None:
+    d1 = tmp_path / "v1.2.3"
+    d2 = tmp_path / ".config"
+    d1.mkdir()
+    d2.mkdir()
+    for folder in (d1, d2):
+        body = open_request(str(folder))
+        assert body["path"] == str(folder)
+        assert "select" not in body
+
+
+def test_commands_supported_handles_missing_exe(tmp_path: Path) -> None:
+    assert commands_supported(tmp_path / "missing.exe") is False

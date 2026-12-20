@@ -28,11 +28,13 @@ from app.core.models import (
 from app.indexer.parsers import extract_text, get_parser
 from app.indexer.scanner import ScannedFile, WalkState, iter_files
 from app.utils.file_utils import (
+    from_long_path,
     get_file_mtime_size,
     is_path_accessible,
     normalize_path,
     should_exclude_dir,
     should_exclude_file,
+    to_long_path,
 )
 from app.utils.logging_utils import setup_logging
 from app.utils.perf_metrics import (
@@ -40,7 +42,7 @@ from app.utils.perf_metrics import (
     end_indexer_perf,
     get_active_perf,
 )
-from app.utils.windows_utils import set_process_below_normal_priority
+from app.utils.windows_utils import is_pid_alive, set_process_below_normal_priority
 
 logger = logging.getLogger("localsearch.indexer")
 
@@ -131,24 +133,7 @@ class IndexerLock:
 
 
 def _pid_is_running(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(  # type: ignore[attr-defined]
-            PROCESS_QUERY_LIMITED_INFORMATION, False, pid
-        )
-        if handle:
-            ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
-            return True
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    return is_pid_alive(pid)
 
 
 def _same_path(left: str, right: str) -> bool:
@@ -218,7 +203,7 @@ class Indexer:
             db.set_meta(conn, "indexer_new", "0")
             db.set_meta(conn, "indexer_updated", "0")
             db.set_meta(conn, "indexer_current_root", "")
-            db.set_meta(conn, "indexer_phase", "counting")
+            db.set_meta(conn, "indexer_phase", "indexing")
             db.set_meta(conn, "indexer_eta_seconds", "")
             db.set_meta(conn, "indexer_rate", "")
             conn.commit()
@@ -246,6 +231,8 @@ class Indexer:
             if not roots:
                 logger.warning("No enabled scan roots")
                 db.set_meta(conn, "indexer_status", "idle")
+                db.set_meta(conn, "indexer_pid", "")
+                db.set_meta(conn, "indexer_phase", "idle")
                 db.set_meta(conn, "indexer_current_root", "")
                 conn.commit()
                 end_indexer_perf(
@@ -316,11 +303,7 @@ class Indexer:
 
                 db.set_meta(conn, "last_successful_scan", str(int(time.time())))
                 db.set_meta(conn, "needs_reconcile", "")
-                db.set_meta(conn, "indexer_status", "idle")
                 db.set_meta(conn, "indexer_pid", "")
-                db.set_meta(conn, "indexer_current_root", "")
-                db.set_meta(conn, "indexer_phase", "idle")
-                db.set_meta(conn, "indexer_eta_seconds", "0")
                 try:
                     content_n = conn.execute(
                         "SELECT COUNT(*) FROM files WHERE content_indexed = 1"
@@ -329,7 +312,12 @@ class Indexer:
                 except Exception:
                     pass
                 self._write_progress(
-                    conn, current_root="", total=total, total_files=grand_total
+                    conn,
+                    current_root="",
+                    total=total,
+                    phase="idle",
+                    status="idle",
+                    total_files=grand_total,
                 )
                 db.wal_checkpoint(conn, "PASSIVE")
             except Exception as exc:
@@ -337,6 +325,7 @@ class Indexer:
                 db.set_meta(conn, "indexer_status", "error")
                 db.set_meta(conn, "indexer_last_error", str(exc)[:500])
                 db.set_meta(conn, "indexer_pid", "")
+                db.set_meta(conn, "indexer_phase", "error")
                 conn.commit()
                 raise
             finally:
@@ -373,6 +362,7 @@ class Indexer:
         root_stats: ScanStats | None = None,
         current_path: str = "",
         phase: str = "indexing",
+        status: str = "running",
         total_files: int = 0,
     ) -> None:
         scanned = total.files_scanned + (root_stats.files_scanned if root_stats else 0)
@@ -397,6 +387,8 @@ class Indexer:
                 eta = str(int(remaining))
             else:
                 eta = "0"
+        if status == "idle":
+            eta = "0"
 
         db.set_meta(conn, "indexer_current_root", current_root)
         db.set_meta(conn, "indexer_current_path", current_path[:500])
@@ -406,7 +398,7 @@ class Indexer:
             db.set_meta(conn, "indexer_total_files", str(total_files))
         db.set_meta(conn, "indexer_new", str(new))
         db.set_meta(conn, "indexer_updated", str(updated))
-        db.set_meta(conn, "indexer_status", "running")
+        db.set_meta(conn, "indexer_status", status)
         db.set_meta(conn, "indexer_heartbeat", str(int(time.time())))
         db.set_meta(conn, "indexer_eta_seconds", eta)
         db.set_meta(conn, "indexer_rate", rate_s)
@@ -893,6 +885,9 @@ class Indexer:
             skip_paths = self._paths_to_skip()
             max_bytes = self.config.max_content_bytes()
             now = int(time.time())
+            touched_root_ids: set[int] = set()
+            content_delta = 0
+            indexed_status_val = int(ContentIndexStatus.INDEXED.value)
 
             for norm in targets:
                 matching_root = self._root_for_path(roots, norm)
@@ -904,11 +899,18 @@ class Indexer:
                     )
 
                 path_obj = Path(norm)
-                if not path_obj.exists() or not path_obj.is_file():
-                    if not path_obj.exists():
-                        stats.deleted += self._delete_indexed_path(
+                long_norm = to_long_path(norm)
+                exists = os.path.exists(long_norm)
+                is_file = exists and os.path.isfile(long_norm)
+                if not exists or not is_file:
+                    if not exists:
+                        del_count, del_content = self._delete_indexed_path(
                             conn, norm, matching_root.id
                         )
+                        stats.deleted += del_count
+                        if del_count > 0:
+                            touched_root_ids.add(matching_root.id)
+                            content_delta -= del_content
                     stats.files_scanned += 1
                     continue
 
@@ -948,6 +950,12 @@ class Indexer:
                         stats.parse_errors += 1
 
                     if existing is not None:
+                        was_indexed = (
+                            1 if existing.content_indexed == indexed_status_val else 0
+                        )
+                        now_indexed = 1 if status == ContentIndexStatus.INDEXED else 0
+                        content_delta += now_indexed - was_indexed
+                        touched_root_ids.add(matching_root.id)
                         existing.filename = filename
                         existing.parent_path = str(path_obj.parent)
                         existing.extension = ext
@@ -962,6 +970,9 @@ class Indexer:
                         db.update_file(conn, existing)
                         stats.updated += 1
                     else:
+                        if status == ContentIndexStatus.INDEXED:
+                            content_delta += 1
+                        touched_root_ids.add(matching_root.id)
                         rec = FileRecord(
                             id=None,
                             filename=filename,
@@ -984,9 +995,27 @@ class Indexer:
                     stats.parse_errors += 1
                     logger.debug("Error indexing file %s: %s", norm, exc)
 
+            if content_delta != 0:
+                cached = db.get_meta(conn, "stats_content_indexed_count")
+                if cached is not None and cached.isdigit():
+                    db.set_meta(
+                        conn,
+                        "stats_content_indexed_count",
+                        str(max(0, int(cached) + content_delta)),
+                    )
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM files WHERE content_indexed = 1"
+                    ).fetchone()
+                    db.set_meta(
+                        conn,
+                        "stats_content_indexed_count",
+                        str(int(row[0]) if row else 0),
+                    )
+
             db.set_meta(conn, "last_successful_scan", str(int(time.time())))
             for root in roots:
-                if root.id is None:
+                if root.id is None or root.id not in touched_root_ids:
                     continue
                 cnt_row = conn.execute(
                     "SELECT COUNT(*) FROM files WHERE scan_root_id = ?", (root.id,)
@@ -1003,25 +1032,36 @@ class Indexer:
         seen: set[str] = set()
         for raw in filepaths:
             norm = normalize_path(raw)
-            path_obj = Path(norm)
-            if path_obj.is_dir():
+            long_norm = to_long_path(norm)
+            if os.path.isdir(long_norm):
                 added = 0
-                for child in path_obj.rglob("*"):
+                stack = [long_norm]
+                while stack:
+                    cur = stack.pop()
                     try:
-                        is_file = child.is_file()
+                        with os.scandir(cur) as it:
+                            for entry in it:
+                                try:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        stack.append(entry.path)
+                                        continue
+                                    is_file = entry.is_file(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if not is_file:
+                                    continue
+                                added += 1
+                                if added > 200:
+                                    raise RuntimeError(
+                                        f"directory change is too large for a targeted update: {norm}"
+                                    )
+                                display = from_long_path(entry.path)
+                                key = os.path.normcase(display)
+                                if key not in seen:
+                                    seen.add(key)
+                                    out.append(display)
                     except OSError:
                         continue
-                    if not is_file:
-                        continue
-                    added += 1
-                    if added > 200:
-                        raise RuntimeError(
-                            f"directory change is too large for a targeted update: {norm}"
-                        )
-                    key = os.path.normcase(str(child))
-                    if key not in seen:
-                        seen.add(key)
-                        out.append(str(child))
                 continue
             key = os.path.normcase(norm)
             if key not in seen:
@@ -1051,29 +1091,46 @@ class Indexer:
                 return True
         return False
 
-    def _delete_indexed_path(self, conn, norm: str, root_id: int) -> int:
+    def _delete_indexed_path(self, conn, norm: str, root_id: int) -> tuple[int, int]:
         deleted = 0
+        deleted_content = 0
+        indexed_val = int(ContentIndexStatus.INDEXED.value)
         existing = db.find_file_by_path(conn, norm)
         if existing is not None and existing.id is not None:
+            if existing.content_indexed == indexed_val:
+                deleted_content += 1
             conn.execute("DELETE FROM files WHERE id = ?", (existing.id,))
             deleted += 1
         prefix = os.path.normpath(norm).rstrip("\\/") + os.sep
         like = (
             prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         )
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) FROM files WHERE scan_root_id = ? "
+            "AND content_indexed = 1 AND filepath LIKE ? ESCAPE '\\'",
+            (root_id, like),
+        ).fetchone()
+        prefix_content = int(cnt_row[0]) if cnt_row else 0
         cur = conn.execute(
             "DELETE FROM files WHERE scan_root_id = ? AND filepath LIKE ? ESCAPE '\\'",
             (root_id, like),
         )
         deleted += cur.rowcount
         if cur.rowcount == 0:
+            cnt_row_ci = conn.execute(
+                "SELECT COUNT(*) FROM files WHERE scan_root_id = ? "
+                "AND content_indexed = 1 AND lower(filepath) LIKE lower(?) ESCAPE '\\'",
+                (root_id, like),
+            ).fetchone()
+            prefix_content = int(cnt_row_ci[0]) if cnt_row_ci else 0
             cur = conn.execute(
                 "DELETE FROM files WHERE scan_root_id = ? "
                 "AND lower(filepath) LIKE lower(?) ESCAPE '\\'",
                 (root_id, like),
             )
             deleted += cur.rowcount
-        return deleted
+        deleted_content += prefix_content
+        return deleted, deleted_content
 
     def _extract_content(
         self,
@@ -1169,14 +1226,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = load_config()
             with db.db_connection(cfg.resolved_database_path()) as conn:
                 if (db.get_meta(conn, "indexer_status") or "") == "running":
-                    # Prefer idle if a successful scan marker exists for this run
-                    started = db.get_meta(conn, "indexer_started") or "0"
-                    last = db.get_meta(conn, "last_successful_scan") or "0"
-                    try:
-                        ok = int(last) >= int(started) > 0
-                    except ValueError:
-                        ok = False
-                    db.set_meta(conn, "indexer_status", "idle" if ok else "idle")
+                    db.set_meta(conn, "indexer_status", "idle")
                     db.set_meta(conn, "indexer_pid", "")
                     db.set_meta(conn, "indexer_phase", "idle")
         except Exception:

@@ -21,7 +21,6 @@ if str(_ROOT) not in sys.path:
 
 from app.update.update_channel import (  # noqa: E402
     DEFAULT_INSTALLER_PAGE_URL,
-    DEFAULT_UPDATE_BASE_URL,
     download_http_file,
     fetch_json_url,
     resolve_update_base_url,
@@ -154,11 +153,13 @@ def desktop_shortcut_path() -> str:
 def build_client_config(version: str, install_dir: str) -> dict:
     from app.update.update_channel import resolve_github_repo
 
-    update_base = resolve_update_base_url() or DEFAULT_UPDATE_BASE_URL
     github_repo = resolve_github_repo() or ""
+    update_base = resolve_update_base_url() or (
+        f"https://github.com/{github_repo}/releases" if github_repo else ""
+    )
     return {
         "version": version,
-        "update_source": "github" if github_repo else "r2",
+        "update_source": "github",
         "github_repo": github_repo,
         "update_base_url": update_base,
         "update_channel": "https",

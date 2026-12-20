@@ -234,3 +234,13 @@ def test_download_empty_blob_without_http(tmp_path: Path):
     assert dest.is_file()
     assert dest.stat().st_size == 0
     assert sha256_file(dest) == empty_sha
+
+
+def test_frozen_public_key_prefers_embedded_over_env(monkeypatch):
+    import sys
+
+    from app.update import signature as sigmod
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LOCALSEARCH_UPDATE_PUBLIC_KEY_PEM", "-----BEGIN PUBLIC KEY-----\nFAKE\n-----END PUBLIC KEY-----")
+    assert sigmod.public_key_pem() == sigmod._EMBEDDED_PUBLIC_KEY_PEM

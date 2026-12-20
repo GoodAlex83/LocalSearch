@@ -1,0 +1,42 @@
+# Secrets & signing keys (app/update/public_key.pem is intentionally tracked)
+keys/*.pem
+keys/r2_updates.json
+keys/*_sftp
+.env
+.env.*
+GH_TOKEN
+.github_token
+
+# Build & release artifacts
+build/
+dist/
+*.spec.bak
+/update.zip
+/version.json
+/manifest.json
+/manifest.sig
+app/update/update_*/
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# Runtime data & logs
+logs/
+data/
+*.db
+*.db-wal
+*.db-shm
+agent.lock
+indexer.lock
+*.log
+
+# Editors & OS
+.cursor/
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

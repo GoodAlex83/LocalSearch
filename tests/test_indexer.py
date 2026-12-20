@@ -289,3 +289,54 @@ def test_ini_and_yaml_are_indexed(app_config: AppConfig, tmp_path: Path) -> None
         assert by_name["app.ini"]["content_indexed"] == ContentIndexStatus.INDEXED.value
         assert "бухгалтерія" in (by_name["app.ini"]["content"] or "")
         assert "пошук" in (by_name["deploy.yaml"]["content"] or "")
+
+
+def test_run_sets_idle_status_and_phase_on_completion(
+    app_config: AppConfig, sample_docs: Path
+) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+
+    _make_indexer(app_config).run()
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        assert db.get_meta(conn, "indexer_status") == "idle"
+        assert db.get_meta(conn, "indexer_phase") == "idle"
+        assert db.get_meta(conn, "indexer_pid") == ""
+        assert db.get_meta(conn, "indexer_current_root") == ""
+        assert db.get_meta(conn, "indexer_eta_seconds") == "0"
+
+
+def test_run_sets_idle_when_no_enabled_roots(app_config: AppConfig) -> None:
+    _make_indexer(app_config).run()
+
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        assert db.get_meta(conn, "indexer_status") == "idle"
+        assert db.get_meta(conn, "indexer_phase") == "idle"
+        assert db.get_meta(conn, "indexer_pid") == ""
+        assert db.get_meta(conn, "indexer_current_root") == ""
+
+
+def test_index_files_updates_stats_content_indexed_count_cache(
+    app_config: AppConfig, sample_docs: Path
+) -> None:
+    with db.db_connection(app_config.resolved_database_path()) as conn:
+        db.add_scan_root(conn, str(sample_docs))
+
+    indexer = _make_indexer(app_config)
+    indexer.run()
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        base_cached = int(db.get_meta(conn, "stats_content_indexed_count") or "0")
+
+    new_file = sample_docs / "added_targeted.txt"
+    new_file.write_text("targeted content update", encoding="utf-8")
+    indexer.index_files([new_file])
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        after_add = int(db.get_meta(conn, "stats_content_indexed_count") or "0")
+    assert after_add == base_cached + 1
+
+    new_file.unlink()
+    indexer.index_files([new_file])
+    with db.db_connection(app_config.resolved_database_path(), readonly=True) as conn:
+        after_del = int(db.get_meta(conn, "stats_content_indexed_count") or "0")
+    assert after_del == base_cached

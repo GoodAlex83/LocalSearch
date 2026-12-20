@@ -6,6 +6,7 @@ import atexit
 import logging
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,12 +22,13 @@ from app.core.config import (
     get_app_data_dir,
     get_lock_path,
     load_config,
-    save_config,
+    update_config_fields,
 )
 from app.indexer.indexer import is_indexer_running
 from app.utils.app_icon import app_icon, apply_app_icon
 from app.utils.logging_utils import setup_logging
 from app.utils.windows_utils import (
+    is_pid_alive,
     set_process_below_normal_priority,
     start_agent_process,
     start_gui_process,
@@ -69,26 +71,7 @@ def _release_agent_lock() -> None:
 
 
 def _pid_running(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        # PROCESS_QUERY_LIMITED_INFORMATION
-        handle = kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return False
-        exit_code = ctypes.c_ulong()
-        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-        kernel32.CloseHandle(handle)
-        # STILL_ACTIVE = 259
-        return bool(ok) and exit_code.value == 259
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    return is_pid_alive(pid)
 
 
 class AgentApp:
@@ -100,6 +83,7 @@ class AgentApp:
         self._watcher: DebouncedRootWatcher | None = None
         self._usn_timer: QTimer | None = None
         self._usn_active = False
+        self._usn_worker_lock = threading.Lock()
         self._update_check_busy = False
         self._pending_update_manifest: dict | None = None
         self._update_timer: QTimer | None = None
@@ -189,10 +173,10 @@ class AgentApp:
             )
             return
         if active and active.lower() != wanted.strip().lower():
-            self.config.agent_hotkey = active
             try:
-                save_config(self.config)
+                self.config = update_config_fields({"agent_hotkey": active})
             except OSError:
+                self.config.agent_hotkey = active
                 logger.debug("Could not persist fallback hotkey", exc_info=True)
             logger.warning("Hotkey fallback: %s → %s", wanted, active)
         self.tray.setToolTip(self._versioned_tooltip(hotkey=active))
@@ -291,11 +275,11 @@ class AgentApp:
         return (time.time() - last) >= hours * 3600
 
     def _mark_update_checked(self) -> None:
-        self.config = load_config()
-        self.config.last_app_update_check_ts = time.time()
+        now = time.time()
         try:
-            save_config(self.config)
+            self.config = update_config_fields({"last_app_update_check_ts": now})
         except OSError:
+            self.config.last_app_update_check_ts = now
             logger.debug("Could not persist last_app_update_check_ts", exc_info=True)
 
     def _maybe_daily_update_check(self) -> None:
@@ -391,17 +375,15 @@ class AgentApp:
             also_start_agent=True,
         )
         if not accepted and version:
-            self.config.dismissed_update_version = version
             try:
-                save_config(self.config)
+                self.config = update_config_fields({"dismissed_update_version": version})
             except OSError:
-                pass
+                self.config.dismissed_update_version = version
         elif accepted:
-            self.config.dismissed_update_version = ""
             try:
-                save_config(self.config)
+                self.config = update_config_fields({"dismissed_update_version": ""})
             except OSError:
-                pass
+                self.config.dismissed_update_version = ""
             self._pending_update_manifest = None
 
     def _on_update_balloon_clicked(self) -> None:
@@ -410,30 +392,32 @@ class AgentApp:
             return
         self._prompt_install_update(manifest)
 
-    def request_scan(self, *, force: bool = False) -> None:
+    def request_scan(self, *, force: bool = False) -> bool:
         if not self.act_auto.isChecked() and not force:
-            return
-        if is_indexer_running() or get_lock_path().exists() and is_indexer_running():
+            return False
+        if is_indexer_running():
             logger.debug("Indexer busy — skip agent scan")
-            return
+            return False
         now = time.monotonic()
         cooldown = max(30, int(self.config.agent_scan_cooldown_seconds))
         if not force and (now - self._last_scan_ts) < cooldown:
             logger.debug("Scan cooldown active")
-            return
+            return False
         # USN live: skip routine full walks; only rare reconcile or force.
         if not force and self._usn_live_healthy():
             if not self._full_reconcile_due():
                 logger.debug("USN live healthy — skip full agent scan")
-                return
+                return False
             logger.info("USN live — starting rare full reconcile")
         try:
             start_indexer_process(rebuild=False)
             self._last_scan_ts = now
             self._mark_full_reconcile()
             logger.info("Agent spawned indexer scan")
+            return True
         except OSError:
             logger.exception("Failed to spawn indexer")
+            return False
 
     def _roots(self) -> list[str]:
         cfg = load_config()
@@ -466,6 +450,9 @@ class AgentApp:
             roots,
             debounce_seconds=self.config.agent_watcher_debounce_seconds,
             on_change=self._on_watcher_change,
+            excluded_directories=self.config.excluded_directories,
+            excluded_extensions=self.config.excluded_extensions,
+            excluded_patterns=self.config.excluded_patterns,
         )
         self._watcher.start()
 
@@ -487,13 +474,20 @@ class AgentApp:
             return
         if not getattr(self.config, "ntfs_usn_live", False):
             return
+        worker_lock = getattr(self, "_usn_worker_lock", None)
+        if worker_lock is not None and worker_lock.locked():
+            return
         try:
             from app.indexer.mft_service import ack_queue, peek_queue
         except Exception:
             return
         events, line_count = peek_queue(max_items=300)
-        if not events:
+        if line_count == 0:
             return
+        if not events:
+            ack_queue(line_count)
+            return
+        has_reconcile = any(ev.get("op") == "reconcile" for ev in events)
         paths: list[str] = []
         seen: set[str] = set()
         for ev in events:
@@ -502,12 +496,12 @@ class AgentApp:
                 continue
             seen.add(path)
             paths.append(path)
-        if not paths:
+        if not paths and not has_reconcile:
             ack_queue(line_count)
             return
         self._usn_active = True
-        logger.info("USN queue: %d paths to reindex/delete", len(paths))
-        if len(paths) > 200:
+        logger.info("USN queue: %d paths to reindex/delete (reconcile=%s)", len(paths), has_reconcile)
+        if has_reconcile or len(paths) > 200:
             try:
                 path = load_config().resolved_database_path()
                 db.ensure_db(path)
@@ -516,17 +510,26 @@ class AgentApp:
                     conn.commit()
             except Exception:
                 logger.debug("Could not mark needs_reconcile", exc_info=True)
-            self.request_scan(force=True)
-            ack_queue(line_count)
+            started = self.request_scan(force=True)
+            if started:
+                ack_queue(line_count)
+            else:
+                logger.info("Reconcile scan did not start — keeping USN queue events for next poll")
             return
-        import threading
-
-        threading.Thread(
-            target=self._run_targeted_index,
-            args=(paths, line_count),
-            daemon=True,
-            name="UsnTargetedIndexer",
-        ).start()
+        if worker_lock is not None and not worker_lock.acquire(blocking=False):
+            return
+        try:
+            threading.Thread(
+                target=self._run_targeted_index,
+                args=(paths, line_count),
+                kwargs={"worker_lock": worker_lock},
+                daemon=True,
+                name="UsnTargetedIndexer",
+            ).start()
+        except Exception:
+            if worker_lock is not None:
+                worker_lock.release()
+            raise
 
     def _on_watcher_change(self, paths: set[str] | None = None) -> None:
         if not self.act_auto.isChecked():
@@ -548,43 +551,56 @@ class AgentApp:
         else:
             self.request_scan(force=True)
 
-    def _run_targeted_index(self, paths: list[str], queue_lines: int | None = None) -> None:
-        from app.indexer.indexer import Indexer, IndexerLock, IndexerLockError
-
-        lock = IndexerLock()
+    def _run_targeted_index(
+        self,
+        paths: list[str],
+        queue_lines: int | None = None,
+        *,
+        worker_lock: threading.Lock | None = None,
+    ) -> None:
         try:
-            lock.acquire()
-        except IndexerLockError:
-            logger.info("Indexer is busy — leave queue events for the next poll")
-            return
-        failed = False
-        try:
-            cfg = load_config()
-            indexer = Indexer(cfg)
-            stats = indexer.index_files(paths)
-            logger.info(
-                "Targeted index done: new=%d updated=%d deleted=%d unchanged=%d errors=%d",
-                stats.new,
-                stats.updated,
-                stats.deleted,
-                stats.unchanged,
-                stats.parse_errors,
-            )
-            if queue_lines:
-                from app.indexer.mft_service import ack_queue
+            from app.indexer.indexer import Indexer, IndexerLock, IndexerLockError
 
-                ack_queue(queue_lines)
-        except Exception:
-            logger.exception("Targeted index failed, fallback to scan")
-            failed = True
+            lock = IndexerLock()
+            try:
+                lock.acquire()
+            except IndexerLockError:
+                logger.info("Indexer is busy — leave queue events for the next poll")
+                return
+            failed = False
+            try:
+                cfg = load_config()
+                indexer = Indexer(cfg)
+                stats = indexer.index_files(paths)
+                logger.info(
+                    "Targeted index done: new=%d updated=%d deleted=%d unchanged=%d errors=%d",
+                    stats.new,
+                    stats.updated,
+                    stats.deleted,
+                    stats.unchanged,
+                    stats.parse_errors,
+                )
+                if queue_lines:
+                    from app.indexer.mft_service import ack_queue
+
+                    ack_queue(queue_lines)
+            except Exception:
+                logger.exception("Targeted index failed, fallback to scan")
+                failed = True
+            finally:
+                lock.release()
+            if failed:
+                self.request_scan(force=True)
         finally:
-            lock.release()
-        if failed:
-            self.request_scan(force=True)
+            if worker_lock is not None:
+                worker_lock.release()
 
     def _toggle_watcher(self, enabled: bool) -> None:
-        self.config.agent_watcher_enabled = enabled
-        save_config(self.config)
+        try:
+            self.config = update_config_fields({"agent_watcher_enabled": enabled})
+        except OSError:
+            self.config.agent_watcher_enabled = enabled
+            logger.debug("Could not persist agent_watcher_enabled", exc_info=True)
         self._start_watcher()
 
     def _apply_appearance(self) -> None:

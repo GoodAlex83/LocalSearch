@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core import database as db
-from app.core.config import AppConfig, load_config, save_config
+from app.core.config import AppConfig, load_config, update_config_fields
 from app.core.index_status import IndexState, format_status_line, read_index_status
 from app.core.models import SearchMode, SearchResult
 from app.core.search_engine import SearchEngine, SearchPage, query_highlight_terms
@@ -96,6 +96,7 @@ class SearchRunnable(QRunnable):
                         self.query,
                         document_type=self.doc_type,
                         limit=min(20, self.limit),
+                        path_prefix=self.path_prefix,
                     )
                     self.signals.partial.emit(page, self.query_id)
                     return
@@ -345,8 +346,8 @@ class MainWindow(QMainWindow):
             overlay.on_appearance_changed()
 
     def toggle_dark_light(self) -> None:
-        self.config.theme = "light" if current_tokens().is_dark else "dark"
-        save_config(self.config)
+        new_theme = "light" if current_tokens().is_dark else "dark"
+        self.config = update_config_fields({"theme": new_theme})
         self.apply_theme()
 
     def change_font_scale(self, delta: int) -> None:
@@ -354,8 +355,7 @@ class MainWindow(QMainWindow):
         new = 100 if delta == 0 else step_font_scale(cur, delta)
         if new == normalize_font_scale(cur):
             return
-        self.config.ui_font_scale = new
-        save_config(self.config)
+        self.config = update_config_fields({"ui_font_scale": new})
         self.apply_theme()
         self.status_label.setText(f"Розмір шрифту: {new}%")
 
@@ -365,8 +365,7 @@ class MainWindow(QMainWindow):
         with db.db_connection(self.db_path) as conn:
             roots = db.list_scan_roots(conn)
         if roots:
-            self.config.first_run_completed = True
-            save_config(self.config)
+            self.config = update_config_fields({"first_run_completed": True})
             return
 
         reply = QMessageBox.information(
@@ -389,8 +388,7 @@ class MainWindow(QMainWindow):
             )
             if ask == QMessageBox.StandardButton.Yes:
                 self.start_reindex()
-        self.config.first_run_completed = True
-        save_config(self.config)
+        self.config = update_config_fields({"first_run_completed": True})
 
     def _usn_live_healthy(self) -> bool:
         if not getattr(self.config, "ntfs_usn_live", False):
@@ -421,19 +419,17 @@ class MainWindow(QMainWindow):
         except Exception:
             return
         if not is_under_localappdata(self.db_path):
-            self.config.hdd_index_offer_done = True
             try:
-                save_config(self.config)
+                self.config = update_config_fields({"hdd_index_offer_done": True})
             except OSError:
-                pass
+                self.config.hdd_index_offer_done = True
             return
         suggested = suggest_hdd_index_path()
         if suggested is None:
-            self.config.hdd_index_offer_done = True
             try:
-                save_config(self.config)
+                self.config = update_config_fields({"hdd_index_offer_done": True})
             except OSError:
-                pass
+                self.config.hdd_index_offer_done = True
             return
         cur_media = media_label_for_path(self.db_path)
         new_media = media_label_for_path(suggested)
@@ -446,13 +442,13 @@ class MainWindow(QMainWindow):
             f"Перенести на?\n{suggested} ({new_media})",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        self.config.hdd_index_offer_done = True
         if reply != QMessageBox.StandardButton.Yes:
             try:
-                save_config(self.config)
+                self.config = update_config_fields({"hdd_index_offer_done": True})
             except OSError:
-                pass
+                self.config.hdd_index_offer_done = True
             return
+        self.config.hdd_index_offer_done = True
         if is_indexer_running():
             QMessageBox.warning(
                 self,
@@ -466,11 +462,16 @@ class MainWindow(QMainWindow):
         from app.gui.db_migrate import run_database_relocate
 
         def on_ok(new_path: Path) -> None:
-            self.config.database_path = str(new_path)
-            self.config.hdd_index_offer_done = True
             try:
-                save_config(self.config)
+                self.config = update_config_fields(
+                    {
+                        "database_path": str(new_path),
+                        "hdd_index_offer_done": True,
+                    }
+                )
             except OSError:
+                self.config.database_path = str(new_path)
+                self.config.hdd_index_offer_done = True
                 logger.exception("Failed to save config after DB move")
             self.db_path = new_path
             # Show success first — COUNT(*) on a large HDD DB must not block the dialog.
@@ -563,8 +564,8 @@ class MainWindow(QMainWindow):
         if not isinstance(page, SearchPage):
             return
         self.results.set_highlight_terms(query_highlight_terms(query))
-        self.results.set_results(page.results, has_more=True, similar=[])
-        self.search.set_result_count(len(page.results), has_more=True)
+        self.results.set_results(page.results, has_more=False, similar=[])
+        self.search.set_result_count(len(page.results), has_more=False)
         first = page.results[0] if page.results else None
         self.preview_pane.show_result(first, self.db_path, query=query)
 
@@ -635,11 +636,11 @@ class MainWindow(QMainWindow):
                 self.start_reindex()
             return
         try:
-            with db.db_connection(self.db_path) as conn:
-                db.record_file_open(conn, result.id)
             open_file(str(path))
         except OSError as exc:
             QMessageBox.critical(self, "Помилка", str(exc))
+            return
+        db.record_file_open_async(self.db_path, result.id)
 
     def _reveal_result(self, result: SearchResult) -> None:
         from app.utils.file_manager import reveal_location

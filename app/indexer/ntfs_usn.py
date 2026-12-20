@@ -101,6 +101,7 @@ class UsnJournalState:
     letter: str
     journal_id: int
     next_usn: int
+    needs_reconcile: bool = False
 
 
 def parse_usn_records(buf: bytes, *, skip_leading_usn: bool = True) -> list[UsnChange]:
@@ -239,11 +240,31 @@ def read_journal_changes(
         if not ok:
             err = ctypes.get_last_error()
             # Journal may have wrapped / id changed
-            logger.debug("FSCTL_READ_USN_JOURNAL err=%s on %s", err, state.letter)
+            logger.warning(
+                "FSCTL_READ_USN_JOURNAL err=%s on %s — marking needs_reconcile",
+                err,
+                state.letter,
+            )
             refreshed = query_journal(state.letter)
             if refreshed is None:
-                return state, []
-            return refreshed, []
+                return (
+                    UsnJournalState(
+                        letter=state.letter,
+                        journal_id=state.journal_id,
+                        next_usn=state.next_usn,
+                        needs_reconcile=True,
+                    ),
+                    [],
+                )
+            return (
+                UsnJournalState(
+                    letter=refreshed.letter,
+                    journal_id=refreshed.journal_id,
+                    next_usn=refreshed.next_usn,
+                    needs_reconcile=True,
+                ),
+                [],
+            )
 
         raw = buffer.raw[: returned.value]
         if len(raw) < 8:
@@ -254,6 +275,7 @@ def read_journal_changes(
             letter=state.letter,
             journal_id=state.journal_id,
             next_usn=next_usn,
+            needs_reconcile=False,
         )
         return new_state, changes
     finally:

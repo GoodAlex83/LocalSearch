@@ -168,24 +168,42 @@ def download_plan_files(plan: UpdatePlan, work: Path, on_progress=None) -> Path:
             done += item.size
             continue
 
+        last_pct = -1
+
         def cb(transferred: int, _total: int, _done=done, _size=item.size) -> None:
+            nonlocal last_pct
             cur = _done + transferred
-            pct = 5 + int(70 * cur / total)
+            pct = min(74, 5 + int(70 * cur / total))
+            if pct == last_pct and transferred < _size:
+                return
+            last_pct = pct
             _progress_write(
                 work,
                 "downloading",
-                min(74, pct),
+                pct,
                 f"Завантаження {item.path}…",
                 transferred=cur,
                 total=total,
             )
             if on_progress:
-                on_progress("downloading", min(74, pct), f"Завантаження {item.path}…", cur, total)
+                on_progress("downloading", pct, f"Завантаження {item.path}…", cur, total)
+
+        import inspect
 
         from app.update.transfer import MissingBlob, download_verified, full_zip_fallback
 
+        dl_kwargs: dict[str, object] = {"size": item.size, "sha256": item.sha256}
         try:
-            download_verified(item.url, dest, size=item.size, sha256=item.sha256)
+            sig = inspect.signature(download_verified)
+            if "on_progress" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                dl_kwargs["on_progress"] = cb
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            download_verified(item.url, dest, **dl_kwargs)  # type: ignore[arg-type]
             cb(item.size, item.size)
         except MissingBlob as exc:
             offer = full_zip_fallback(

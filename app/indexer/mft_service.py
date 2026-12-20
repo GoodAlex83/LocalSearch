@@ -15,10 +15,14 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Iterator
 
 from app.core import database as db
 from app.core.config import get_app_data_dir, get_project_root, load_config, save_config
@@ -28,6 +32,8 @@ logger = logging.getLogger("localsearch.mft_service")
 
 SERVICE_TASK_NAME = "LocalSearchMftHelper"
 QUEUE_FILENAME = "usn_queue.jsonl"
+MAX_QUEUE_BYTES = 10 * 1024 * 1024
+_QUEUE_THREAD_LOCK = threading.Lock()
 STATE_FILENAME = "usn_journal_state.json"
 PID_FILENAME = "mft_service.pid"
 
@@ -44,38 +50,126 @@ def pid_path() -> Path:
     return get_app_data_dir() / PID_FILENAME
 
 
+@contextmanager
+def _queue_lock(path: Path) -> Iterator[None]:
+    """Serialize queue readers and writers across threads and processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    _QUEUE_THREAD_LOCK.acquire()
+    handle = None
+    try:
+        handle = lock_path.open("a+b")
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if handle is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            handle.close()
+        _QUEUE_THREAD_LOCK.release()
+
+
+def _write_reconcile_marker_unlocked(path: Path) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    marker = {"op": "reconcile", "reason": "queue_overflow", "ts": int(time.time())}
+    try:
+        with tmp.open("wb") as fh:
+            fh.write((json.dumps(marker, ensure_ascii=False) + "\n").encode("utf-8"))
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _peek_unlocked(path: Path, max_items: int) -> tuple[list[dict], int]:
+    if max_items <= 0 or not path.exists():
+        return [], 0
+    out: list[dict] = []
+    raw_count = 0
+    try:
+        with path.open("rb") as fh:
+            for _ in range(max_items):
+                raw = fh.readline()
+                if not raw:
+                    break
+                raw_count += 1
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    out.append(obj)
+    except OSError:
+        return [], 0
+    return out, raw_count
+
+
+def _ack_unlocked(path: Path, line_count: int) -> None:
+    if line_count <= 0 or not path.exists():
+        return
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with path.open("rb") as src, tmp.open("wb") as dst:
+            for _ in range(line_count):
+                if not src.readline():
+                    break
+            shutil.copyfileobj(src, dst)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
 def append_queue(events: list[dict]) -> None:
     if not events:
         return
     path = queue_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        for ev in events:
-            fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    payload = "".join(json.dumps(ev, ensure_ascii=False) + "\n" for ev in events).encode(
+        "utf-8"
+    )
+    with _queue_lock(path):
+        cur_size = path.stat().st_size if path.exists() else 0
+        if cur_size >= MAX_QUEUE_BYTES or cur_size + len(payload) > MAX_QUEUE_BYTES:
+            logger.warning(
+                "USN queue exceeded %d bytes; collapsing to reconcile marker",
+                MAX_QUEUE_BYTES,
+            )
+            _write_reconcile_marker_unlocked(path)
+            return
+        with path.open("ab") as fh:
+            fh.write(payload)
 
 
 def peek_queue(max_items: int = 500) -> tuple[list[dict], int]:
     """Read up to max_items events without removing them. Returns (events, line_count)."""
     path = queue_path()
-    if not path.exists():
+    if max_items <= 0 or not path.exists():
         return [], 0
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return [], 0
-    if not lines:
-        return [], 0
-    take = lines[:max_items]
-    out: list[dict] = []
-    for line in take:
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            out.append(json.loads(text))
-        except json.JSONDecodeError:
-            continue
-    return out, len(take)
+    with _queue_lock(path):
+        return _peek_unlocked(path, max_items)
 
 
 def ack_queue(line_count: int) -> None:
@@ -83,27 +177,17 @@ def ack_queue(line_count: int) -> None:
     if line_count <= 0:
         return
     path = queue_path()
-    if not path.exists():
-        return
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return
-    rest = lines[line_count:]
-    try:
-        if rest:
-            path.write_text("\n".join(rest) + "\n", encoding="utf-8")
-        else:
-            path.write_text("", encoding="utf-8")
-    except OSError:
-        pass
+    with _queue_lock(path):
+        _ack_unlocked(path, line_count)
 
 
 def consume_queue(max_items: int = 500) -> list[dict]:
     """Read and remove up to max_items events. Prefer peek_queue + ack_queue."""
-    events, count = peek_queue(max_items)
-    ack_queue(count)
-    return events
+    path = queue_path()
+    with _queue_lock(path):
+        events, count = _peek_unlocked(path, max_items)
+        _ack_unlocked(path, count)
+        return events
 
 
 def load_states() -> dict[str, dict]:
@@ -324,6 +408,8 @@ def is_helper_installed() -> bool:
 
 
 def is_helper_running() -> bool:
+    from app.utils.windows_utils import is_pid_alive
+
     path = pid_path()
     if not path.exists():
         return False
@@ -331,24 +417,7 @@ def is_helper_running() -> bool:
         pid = int(path.read_text(encoding="utf-8").strip() or "0")
     except ValueError:
         return False
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        handle = kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return False
-        exit_code = ctypes.c_ulong()
-        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-        kernel32.CloseHandle(handle)
-        return bool(ok) and exit_code.value == 259
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    return is_pid_alive(pid)
 
 
 def helper_bat_path() -> Path:
@@ -472,11 +541,54 @@ def _clear_pid() -> None:
         pass
 
 
+def _mark_db_needs_reconcile(db_path: Path) -> None:
+    try:
+        db.ensure_db(db_path)
+        with db.db_connection(db_path) as conn:
+            db.set_meta(conn, "needs_reconcile", "1")
+    except Exception:
+        logger.debug("Could not mark needs_reconcile in DB", exc_info=True)
+
+
+def _poll_letters(
+    db_path: Path,
+    states: dict[str, Any],
+    letters: dict[str, list[str]],
+) -> list[dict]:
+    from app.indexer.ntfs_usn import collect_changed_paths
+
+    events: list[dict] = []
+    for letter, root_list in letters.items():
+        state = states.get(letter)
+        if state is None:
+            continue
+        new_state, upsert, deleted, rescan_roots = collect_changed_paths(
+            state, root_list, wait_ms=0
+        )
+        states[letter] = new_state
+        if getattr(new_state, "needs_reconcile", False):
+            _mark_db_needs_reconcile(db_path)
+            events.append(
+                {
+                    "op": "reconcile",
+                    "reason": f"usn_journal_error:{letter}",
+                    "ts": int(time.time()),
+                }
+            )
+            new_state.needs_reconcile = False
+        for p in upsert:
+            events.append({"op": "upsert", "path": p, "ts": int(time.time())})
+        for p in deleted:
+            events.append({"op": "delete", "path": p, "ts": int(time.time())})
+        for p in rescan_roots:
+            events.append({"op": "upsert", "path": p, "ts": int(time.time())})
+    return events
+
+
 def run_daemon(*, poll_seconds: float = 2.0) -> int:
     """Poll USN journals for enabled scan roots; append path events to queue."""
     from app.indexer.ntfs_usn import (
         UsnJournalState,
-        collect_changed_paths,
         start_journal_for_root,
     )
 
@@ -518,21 +630,7 @@ def run_daemon(*, poll_seconds: float = 2.0) -> int:
                 if st.letter not in states:
                     states[st.letter] = st
 
-            events: list[dict] = []
-            for letter, root_list in letters.items():
-                state = states.get(letter)
-                if state is None:
-                    continue
-                new_state, upsert, deleted, rescan_roots = collect_changed_paths(
-                    state, root_list, wait_ms=0
-                )
-                states[letter] = new_state
-                for p in upsert:
-                    events.append({"op": "upsert", "path": p, "ts": int(time.time())})
-                for p in deleted:
-                    events.append({"op": "delete", "path": p, "ts": int(time.time())})
-                for p in rescan_roots:
-                    events.append({"op": "upsert", "path": p, "ts": int(time.time())})
+            events = _poll_letters(cfg.resolved_database_path(), states, letters)
 
             if events:
                 append_queue(events)

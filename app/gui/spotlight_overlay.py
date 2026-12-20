@@ -29,7 +29,7 @@ from app.core.models import SearchMode, SearchResult
 from app.core.search_engine import SearchEngine, SearchPage, query_highlight_terms
 from app.gui.operator_completer import attach_operator_completer
 from app.gui.results_widget import ResultItemWidget
-from app.core.config import save_config
+from app.core.config import update_config_fields
 from app.gui.styles import fs
 from app.utils.windows_utils import open_file, reveal_in_explorer
 
@@ -272,11 +272,12 @@ class SpotlightOverlay(QWidget):
     def _persist_position(self) -> None:
         pos = self.pos()
         self._user_placed = True
-        self.config.overlay_x = int(pos.x())
-        self.config.overlay_y = int(pos.y())
+        x, y = int(pos.x()), int(pos.y())
         try:
-            save_config(self.config)
+            self.config = update_config_fields({"overlay_x": x, "overlay_y": y})
         except OSError:
+            self.config.overlay_x = x
+            self.config.overlay_y = y
             logger.debug("Could not save overlay position", exc_info=True)
 
     def _set_mode(self, mode: SearchMode) -> None:
@@ -404,10 +405,12 @@ class SpotlightOverlay(QWidget):
         self._full_for_query = None
         limit = min(40, int(self.config.search_limit))
         min_chars = max(1, int(getattr(self.config, "search_min_chars", 3)))
+        db_path = self.config.resolved_database_path()
+        self.db_path = db_path
 
         if self._mode == SearchMode.EVERYWHERE:
             fast = _OverlaySearchJob(
-                self.db_path,
+                db_path,
                 text,
                 self._mode,
                 "all",
@@ -420,7 +423,7 @@ class SpotlightOverlay(QWidget):
             self._pool.start(fast)
 
         full = _OverlaySearchJob(
-            self.db_path,
+            db_path,
             text,
             self._mode,
             "all",
@@ -482,15 +485,31 @@ class SpotlightOverlay(QWidget):
         self.list.setCurrentRow(row)
 
     def _open_selected(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
         result = self._selected()
         if result is None:
             self._run_search()
             return
+        path = Path(result.filepath)
+        if not path.exists():
+            reply = QMessageBox.warning(
+                self,
+                "Файл недоступний",
+                f"Файл не знайдено:\n{result.filepath}\n\nОновити індекс?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes and hasattr(self._main, "start_reindex"):
+                self._main.start_reindex()
+            return
         try:
-            open_file(result.filepath)
-            self.hide_overlay()
-        except OSError:
+            open_file(str(path))
+        except OSError as exc:
             logger.exception("Open from overlay failed")
+            QMessageBox.critical(self, "Помилка", str(exc))
+            return
+        db.record_file_open_async(self.config.resolved_database_path(), result.id)
+        self.hide_overlay()
 
     def _reveal_selected(self) -> None:
         result = self._selected()

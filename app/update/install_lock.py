@@ -30,21 +30,9 @@ def read_lock_pid(text: str) -> int | None:
 
 
 def _pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
+    from app.utils.windows_utils import is_pid_alive
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-        if handle:
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return True
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    return is_pid_alive(pid)
 
 
 def _kernel32():

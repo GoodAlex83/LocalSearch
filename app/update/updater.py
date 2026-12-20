@@ -63,6 +63,11 @@ PROCESS_NAMES = (
 )
 
 
+def _ps_single_quote(value: str) -> str:
+    """Escape a value for interpolation inside PowerShell single quotes."""
+    return str(value).replace("'", "''")
+
+
 def should_skip_extract(arcname: str) -> bool:
     """True if this zip entry must not overwrite local user data."""
     norm = arcname.replace("\\", "/").lstrip("./")
@@ -276,7 +281,7 @@ class PortableUpdater:
                     "LocalSearch.exe",
                     also_start_agent=also_start_agent,
                 )
-                return
+                return work
             raise RuntimeError("Updater.exe не знайдено; часткове оновлення неможливе")
 
         args = [
@@ -462,12 +467,18 @@ class PortableUpdater:
             ps_path = os.path.join(self.temp_dir, "install_update.ps1")
             gui_exe = os.path.join(target_dir, executable_name)
             agent_exe = os.path.join(target_dir, "LocalSearchAgent.exe")
+            ps_gui_exe = _ps_single_quote(gui_exe)
+            ps_agent_exe = _ps_single_quote(agent_exe)
+            ps_extracted_dir = _ps_single_quote(extracted_dir)
+            ps_target_dir = _ps_single_quote(target_dir)
+            ps_executable_name = _ps_single_quote(executable_name)
+            ps_temp_dir = _ps_single_quote(self.temp_dir)
             kill_names = ", ".join(
-                f"'{name[:-4] if name.lower().endswith('.exe') else name}'"
+                f"'{_ps_single_quote(name[:-4] if name.lower().endswith('.exe') else name)}'"
                 for name in PROCESS_NAMES
             )
             start_agent = (
-                f"Start-Process -FilePath '{agent_exe}'\n"
+                f"Start-Process -FilePath '{ps_agent_exe}'\n"
                 if also_start_agent
                 else ""
             )
@@ -481,8 +492,8 @@ foreach ($n in @({kill_names})) {{
   Get-Process -Name $n -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }}
 Start-Sleep -Seconds 1
-$src = '{extracted_dir}'
-$dst = '{target_dir}'
+$src = '{ps_extracted_dir}'
+$dst = '{ps_target_dir}'
 $failed = @()
 Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {{
   $rel = $_.FullName.Substring($src.Length).TrimStart('\\','/')
@@ -524,7 +535,7 @@ Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {{
 if ($failed.Count -gt 0) {{
   $failed | Set-Content -Path (Join-Path $dst 'update_failed.log') -Encoding utf8
 }}
-if (-not (Test-Path -LiteralPath (Join-Path $dst '{executable_name}'))) {{
+if (-not (Test-Path -LiteralPath (Join-Path $dst '{ps_executable_name}'))) {{
   exit 1
 }}
 # Clear PyInstaller private env so replaced onefile/onedir EXE is a top-level process
@@ -534,9 +545,9 @@ Remove-Item Env:_PYI_APPLICATION_HOME_DIR -ErrorAction SilentlyContinue
 Remove-Item Env:_PYI_PARENT_PROCESS_LEVEL -ErrorAction SilentlyContinue
 Remove-Item Env:_PYI_SPLASH_IPC -ErrorAction SilentlyContinue
 $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
-Start-Process -FilePath '{gui_exe}'
+Start-Process -FilePath '{ps_gui_exe}'
 {start_agent}Start-Sleep -Seconds 5
-Remove-Item -LiteralPath '{self.temp_dir}' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath '{ps_temp_dir}' -Recurse -Force -ErrorAction SilentlyContinue
 """
             with open(ps_path, "w", encoding="utf-8") as f:
                 f.write(ps_script)

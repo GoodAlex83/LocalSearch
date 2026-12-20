@@ -51,7 +51,9 @@ def _public_key_candidates() -> list[Path]:
 
 
 def public_key_pem() -> bytes:
-    """Load embedded or packaged public key PEM bytes."""
+    """Load embedded public key in frozen builds, else disk / env / embedded."""
+    if getattr(sys, "frozen", False):
+        return _EMBEDDED_PUBLIC_KEY_PEM
     for packaged in _public_key_candidates():
         if packaged.is_file():
             return packaged.read_bytes()

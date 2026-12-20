@@ -225,6 +225,62 @@ def test_path_from_parent_frn_joins_name(monkeypatch) -> None:
     assert path_from_parent_frn("D", 5, "a.txt") == r"D:\Docs\a.txt"
 
 
+def test_read_journal_changes_marks_needs_reconcile_on_error(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.indexer import ntfs_usn
+
+    fake_kernel32 = SimpleNamespace(
+        DeviceIoControl=lambda *_args: 0,
+        CloseHandle=lambda *_args: 1,
+    )
+    monkeypatch.setattr(ntfs_usn, "_open_volume", lambda _letter: 123)
+    monkeypatch.setattr(ntfs_usn, "kernel32", fake_kernel32)
+
+    state = UsnJournalState(letter="D", journal_id=10, next_usn=100)
+
+    # Case 1: query_journal returns a refreshed state
+    refreshed = UsnJournalState(letter="D", journal_id=20, next_usn=500)
+    monkeypatch.setattr(ntfs_usn, "query_journal", lambda _letter: refreshed)
+    new_state, changes = ntfs_usn.read_journal_changes(state)
+    assert changes == []
+    assert new_state.needs_reconcile is True
+    assert new_state.journal_id == 20
+    assert new_state.next_usn == 500
+
+    # Case 2: query_journal returns None
+    monkeypatch.setattr(ntfs_usn, "query_journal", lambda _letter: None)
+    new_state2, changes2 = ntfs_usn.read_journal_changes(state)
+    assert changes2 == []
+    assert new_state2.needs_reconcile is True
+    assert new_state2.journal_id == 10
+    assert new_state2.next_usn == 100
+
+
+def test_mft_poll_marks_db_and_enqueues_reconcile_on_journal_error(
+    tmp_path, monkeypatch
+) -> None:
+    from app.core import database as db
+    from app.indexer import mft_service
+
+    db_path = tmp_path / "mft.db"
+    db.init_db(db_path)
+
+    initial = UsnJournalState(letter="D", journal_id=1, next_usn=10)
+    errored = UsnJournalState(letter="D", journal_id=2, next_usn=99, needs_reconcile=True)
+    monkeypatch.setattr(
+        "app.indexer.ntfs_usn.collect_changed_paths",
+        lambda _state, _roots, wait_ms=0: (errored, [], [], []),
+    )
+
+    states = {"D": initial}
+    events = mft_service._poll_letters(db_path, states, {"D": [r"D:\Docs"]})
+    assert any(ev.get("op") == "reconcile" for ev in events)
+    assert states["D"].needs_reconcile is False
+    with db.db_connection(db_path, readonly=True) as conn:
+        assert db.get_meta(conn, "needs_reconcile") == "1"
+
+
 @pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows only")
 def test_is_ntfs_volume_system_drive() -> None:
     from app.indexer.ntfs_mft import is_ntfs_volume
